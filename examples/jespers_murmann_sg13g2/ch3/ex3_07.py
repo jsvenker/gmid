@@ -8,7 +8,7 @@ at the second step and 325.6 µA at the third, a total of 7.60 %; W from 114.2 t
 import numpy as np
 
 from _igs_tradeoff import COLORS, SHORT, devices, simulate_igs, size_igs, size_with_cdd
-from bookkit import Report, eng, figure
+from bookkit import Report, eng, figure, tech
 from ex3_03 import CL, FO, FT, FU, study
 
 ITERATIONS = 5
@@ -34,7 +34,7 @@ def main():
         s = studies[n]["j"]
         hist[n] = size_with_cdd(mos_all[n], s["g"], s["L"], gm0, CL, iterations=ITERATIONS)
     final = {n: hist[n][-1] for n in feas}
-    chosen = min(feas, key=lambda n: final[n]["ID"])
+    chosen = min((n for n in feas if mos_all[n].family == "lv"), key=lambda n: final[n]["ID"])  # 1.2 V supply: LV devices only
     rows = {}
     for n in feas:
         s = studies[n]["j"]
@@ -50,6 +50,9 @@ def main():
     for n in n_unreached:
         rows[n] = {k: float("nan") for k in next(iter(rows.values())) if k != "verdict"}
         rows[n]["verdict"] = f"fT = {FT / 1e9:g} GHz not reached"
+    for n in rows:  # the book's supply is 1.2 V: an HV device is information only
+        if tech.DEVICES[n][0] == "hv":
+            rows[n]["verdict"] = "; ".join(x for x in ("needs a 3.3 V supply, information only", rows[n]["verdict"]) if x)
     rep.candidates(rows, chosen, caption=f"Each device at its minimum-current point of Example 3.3 (fT = {FT / 1e9:g} GHz), recomputed here, then iterated: the current that gives fu = {eng(FU, 'Hz')} into CL plus its own Cdd. VDS = half the supply.")
     mos = mos_all[chosen]
     s0 = studies[chosen]["j"]

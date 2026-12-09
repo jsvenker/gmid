@@ -48,7 +48,8 @@ def main():
         mos = mos_all[name]
         if name in feasible:
             designs[name] = size_igs(mos, GM_ID, s["Lmax"], gm)
-    chosen = max(designs, key=lambda n: designs[n]["gain"])
+    lv_designs = {n: d_ for n, d_ in designs.items() if mos_all[n].family == "lv"}  # the book's 1.2 V supply: only LV devices can be chosen
+    chosen = max(lv_designs, key=lambda n: lv_designs[n]["gain"])
     rows = {}
     for name, s in studies.items():
         d = designs.get(name)
@@ -61,19 +62,20 @@ def main():
             "VGS (V)": d["VGS"] if d else float("nan"),
             "abs(Av0) at Lmax": d["gain"] if d else float("nan"),
             "fT at Lmax (GHz)": d["ft"] / 1e9 if d else float("nan"),
-            "verdict": (f"gain {d['gain']:.0f} below {designs[chosen]['gain']:.0f}" if name != chosen else "") if d else f"FO < {FAN_OUT_MIN} at every L (best {best_fo:.1f})",
+            "verdict": ("needs a 3.3 V supply, information only" if mos_all[name].family == "hv" else f"gain {d['gain']:.0f} below {designs[chosen]['gain']:.0f}" if name != chosen else "") if d else (
+                "needs a 3.3 V supply, information only; " if mos_all[name].family == "hv" else "") + f"FO < {FAN_OUT_MIN} at every L (best {best_fo:.1f})",
         }
-    runner_up = sorted((n for n in designs if n != chosen), key=lambda n: -designs[n]["gain"])
+    hv_designs = {n: d_ for n, d_ in designs.items() if mos_all[n].family == "hv"}
     rep.candidates(rows, chosen, caption=f"Each device at gm/ID = {GM_ID:g} S/A, ID = {eng(ID, 'A')}, fu = {eng(FU, 'Hz')}, CL = {eng(CL, 'F')} and the longest L with fan-out {FAN_OUT_MIN}; VDS = half the supply.")
     mos, d = mos_all[chosen], designs[chosen]
+    other_lv = [n for n in lv_designs if n != chosen]
     rep.text(f"""
         The current is the same in every device (gm and gm/ID are given), and the gain grows with L while fT falls, so the best design of each device is
-        its Lmax. The criterion is the largest gain at fan-out {FAN_OUT_MIN}: {SHORT[chosen]} ({chosen}) reaches |Av0| = {d['gain']:.1f} at L = {eng(d['L'], 'm')},
-        {', '.join(f"{designs[n]['gain']:.1f} for {n}" for n in runner_up)}.
-        {'The HV p-channel device cannot meet the fan-out at any length: its fT at the shortest L is ' + f"{studies['sg13_hv_pmos']['ft'][0] / 1e9:.2f} GHz." if 'sg13_hv_pmos' not in designs else ''}
+        its Lmax. The book's stage runs from 1.2 V, so only the LV devices can be chosen. The criterion is the largest gain at fan-out {FAN_OUT_MIN}: {SHORT[chosen]} ({chosen}) reaches
+        |Av0| = {d['gain']:.1f} at L = {eng(d['L'], 'm')}, against {', '.join(f"{lv_designs[n]['gain']:.1f} for {n}" for n in other_lv)}.
         At a given L the p-channel devices have the larger gm/gds (the dashed curves of Figure 3.7), so for the same fan-out
-        they win by more than their lower fT costs. The HV devices run at VDS = {mos_all['sg13_hv_nmos'].vdd / 2:g} V (half of 3.3 V), which the 1.2 V application of the book does not offer: the table
-        shows them for completeness, and the verdict is the one the example's criterion gives among all four.
+        they win by more than their lower fT costs. The HV devices are listed for information: they need a 3.3 V supply (VDS = {mos_all['sg13_hv_nmos'].vdd / 2:g} V, half of it) and could not
+        work in this 1.2 V stage. {'The HV n-channel device would reach ' + f"|Av0| = {hv_designs['sg13_hv_nmos']['gain']:.1f} at L = {eng(hv_designs['sg13_hv_nmos']['L'], 'm')}" + ' at that supply; ' if 'sg13_hv_nmos' in hv_designs else ''}{'the HV p-channel device reaches fT = ' + f"{studies['sg13_hv_pmos']['ft'][0] / 1e9:.2f} GHz at its shortest L and could not meet the fan-out at any length." if 'sg13_hv_pmos' not in designs else ''}
     """)
 
     rep.heading("Design")
@@ -206,7 +208,7 @@ def main():
     rep.text(f"""
         The book's 65 nm device has gm/ID = 15 at fT = 26.5 GHz, 0.6 µm for FO = 10 and a gain of 100 there. The IHP devices reach fT = {studies['sg13_lv_nmos']['ft'][0] / 1e9:.1f} GHz (LV n-channel) at gm/ID = 15
         and the shortest L, which is {mos_all['sg13_lv_nmos'].L[0] * 1e6:.2f} µm here, and the fan-out of 10 is reached at {studies['sg13_lv_nmos']['Lmax'] * 1e6:.2f} µm (LV n),
-        {studies['sg13_lv_pmos']['Lmax'] * 1e6:.2f} µm (LV p) and {studies['sg13_hv_nmos']['Lmax'] * 1e6:.2f} µm (HV n). The n-channel LV gain is only {designs['sg13_lv_nmos']['gain']:.0f} there
+        {studies['sg13_lv_pmos']['Lmax'] * 1e6:.2f} µm (LV p) and {studies['sg13_hv_nmos']['Lmax'] * 1e6:.2f} µm (HV n, at 3.3 V only). The n-channel LV gain is only {designs['sg13_lv_nmos']['gain']:.0f} there
         (the book's n-channel has about 100); the p-channel devices have more. The book's L values are replaced by the tables' (0.13 µm for LV, 0.45 µm for HV n);
         the fine L grid is interpolated (log scale) between the tables' lengths.
     """)

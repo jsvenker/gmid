@@ -69,12 +69,12 @@ def main():
             rows[name] = {"driver L1 (µm)": float("nan"), "(gm/ID)1 (S/A)": float("nan"), "abs(Av0)": float("nan"),
                           "ID (µA)": float("nan"), "W1 (µm)": float("nan"), "W2 (µm)": float("nan"),
                           "VGS1 (V)": float("nan"), "VGS2 (V)": float("nan"), "swing (V)": float("nan"),
-                          "verdict": f"fT = {eng(FU * FO, 'Hz')} not reached: the driver's best fT is {eng(best_ft(drv), 'Hz', 3)} at VDD/2"}
+                          "verdict": ("needs a 3.3 V supply, information only; " if drv.family == "hv" else "") + f"fT = {eng(FU * FO, 'Hz')} not reached: the driver's best fT is {eng(best_ft(drv), 'Hz', 3)} at VDD/2"}
             continue
         swing = VDD - d["vdsat1"] - d["vdsat2"]
         verdict = ""
         if "HV" in name:
-            verdict = (f"3.3 V device, not a candidate at {VDD} V: VGS1 = {d['VGS1']:.2f} V of the {VDD} V supply, "
+            verdict = (f"needs a 3.3 V supply, information only (here run at {VDD} V): VGS1 = {d['VGS1']:.2f} V of the {VDD} V supply, "
                        f"ID = {eng(d['ID'], 'A', 3)}, W2 = {eng(d['W2'], 'm', 3)}")
         elif "RF" in name:
             verdict = (f"{100 * (d['gain'] / ref['gain'] - 1):+.0f} % gain, which comes from the RF model's smaller tabulated "
@@ -162,8 +162,8 @@ def main():
     ax2.plot(L2_sweep * 1e6, [10 * s["gain"] for s in sweep], label="10 x abs(Av0max)")
     ax2.set_xlabel("L2 (µm)")
     ax2.legend()
-    rep.figure(fig, "geometry_vs_l2", "(a) Device geometries and (b) drain current and maximum gain of the actively loaded stage "
-                                      "against the gate length of the load (the book's Figure 3.25).")
+    rep.figure(fig, "geometry_vs_l2", "The sized stage as the load length L2 varies: (a) driver and load lengths and widths, "
+                                      "(b) bias current and the largest gain reached; cf. the book's Figure 3.25.")
     # the gain against L1 for the three loads (the maximum the flow picks)
     fig, ax = figure()
     for L2 in L2_LIST:

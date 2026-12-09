@@ -152,7 +152,7 @@ def main():
         d["ok"] = not reasons
         row["verdict"] = "; ".join(reasons)
         rows[name] = row
-    feasible_std = [n for n in CANDIDATES if designs[n]["ok"] and "_rf_" not in n]
+    feasible_std = [n for n in CANDIDATES if designs[n]["ok"] and "_rf_" not in n and tech.DEVICES[n][0] == "lv"]  # 1.2 V supply: LV devices only
     chosen_name = max(feasible_std, key=lambda n: designs[n]["gain"])
     ref = designs[chosen_name]
     for name in CANDIDATES:
@@ -160,6 +160,9 @@ def main():
             rows[name]["verdict"] = "highest gain at the given speed among the devices that fit the bias"
         elif designs[name]["ok"] and "_rf_" in name:
             rows[name]["verdict"] = f"fits, {100 * (designs[name]['gain'] / ref['gain'] - 1):+.1f} % gain: the RF model gives no advantage here; standard layout"
+    for n in rows:  # the book's supply is 1.2 V: an HV device is information only
+        if tech.DEVICES[n][0] == "hv":
+            rows[n]["verdict"] = "; ".join(x for x in ("needs a 3.3 V supply, information only", rows[n]["verdict"]) if x)
     rep.candidates(rows, chosen_name,
                    caption=f"The pair in each device at its shortest channel, gm/ID = {GM_ID:g} S/A, ID = {eng(GM / GM_ID, 'A', 4)}, VIC = {VIC} V, VOC = {VOC:g} V, VDD = {VDD} V. "
                            f"An n-channel pair has its bulk at ground (VS = VSB); a p-channel pair has its well on its own source and the tail source to VDD. "
@@ -169,7 +172,7 @@ def main():
     rep.text(f"""
         The input common level of {VIC} V is a specification. With it the n-channel pair puts the tail node at {d['VS'] * 1e3:.0f} mV, leaving the tail current
         source {d['tail'] * 1e3:.0f} mV; the p-channel pair would put it at {pl['VS']:.2f} V, {pl['tail'] * 1e3:.0f} mV below the {VDD} V supply, so no tail source fits (and its transit
-        frequency at this inversion is lower: FO = {pl.get('fan_out', float('nan')):.1f}). The HV devices fail on the tail headroom and the transit frequency
+        frequency at this inversion is lower: FO = {pl.get('fan_out', float('nan')):.1f}). The HV devices need a 3.3 V supply and would fail anyway on the tail headroom and the transit frequency
         (FO = {designs['sg13_hv_nmos']['fan_out']:.1f} and {designs['sg13_hv_pmos']['fan_out']:.1f} against the {FAN_OUT_MIN} the stage model needs). The RF n-channel device fits and has the same gain, so the standard device,
         whose layout is the one one would draw for a 1 GHz stage, is kept. All fitting candidates have the same current (gm/ID is given); the
         n-channel device wins with a gain of {d['gain']:.1f}. Biasing: gates at VIC, tail node at VS = {d['VS']:.3f} V, drains at VOC = {VOC:g} V

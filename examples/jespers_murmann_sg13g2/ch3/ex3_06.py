@@ -13,7 +13,7 @@ import numpy as np
 from scipy.optimize import brentq, minimize_scalar
 
 from _igs_tradeoff import COLORS, FAN_OUT_MIN, SHORT, crossing, devices, simulate_igs
-from bookkit import Report, eng, figure
+from bookkit import Report, eng, figure, tech
 
 FU = 100e6
 CL = 1e-12
@@ -172,7 +172,7 @@ def main():
     i1 = FT_TARGETS.index(1.0)
     chosen = {}
     for G in GAINS:
-        feas = [n for n in mos_all if designs[n][G]]
+        feas = [n for n in mos_all if designs[n][G] and mos_all[n].family == "lv"]  # 1.2 V supply: LV devices only
         chosen[G] = min(feas, key=lambda n: designs[n][G]["min_i"]["ID"]) if feas else None
     rows = {}
     for n, mos in mos_all.items():
@@ -191,6 +191,9 @@ def main():
                 notes.append(f"least current at gain {G:g}")
         row["verdict"] = "; ".join(notes)
         rows[n] = row
+    for n in rows:  # the book's supply is 1.2 V: an HV device is information only
+        if tech.DEVICES[n][0] == "hv":
+            rows[n]["verdict"] = "; ".join(x for x in ("needs a 3.3 V supply, information only", rows[n]["verdict"]) if x)
     first = next(n for n in rows if np.isfinite(rows[n][f"gain {GAINS[0]:g}: min ID (µA)"]))
     rows = {first: rows[first], **{k: v for k, v in rows.items() if k != first}}
     rep.candidates(rows, sorted({c for c in chosen.values() if c}),
@@ -205,7 +208,7 @@ def main():
         The deciding quantity is the current for the given gm, that is the largest gm/ID that still has a fan-out of {FAN_OUT_MIN}, on the contour of the wanted gain; maximum FO is the second design of each gain.
         A device must reach the gain at fT = 1 GHz: the largest gain at 1 GHz is {', '.join(f"{t37[n][i1]['gain']:.0f} ({n})" for n in mos_all if t37[n][i1])}. Least current: {'; '.join(lines)}.
         {''.join(f"The {n} cannot reach a gain of {G:g} at fT = 1 GHz. " for G in GAINS for n in mos_all if not designs[n][G])}
-        {'The 3.3 V winner runs at VDS = ' + f"{mos_all[chosen[GAINS[0]]].vdd / 2:g}" + ' V; the best 1.2 V device for each gain is in the table.' if any('_hv_' in (c or '') for c in chosen.values()) else ''}
+        Only the LV devices can be chosen, the book's supply being 1.2 V; the HV rows (VDS = {mos_all['sg13_hv_nmos'].vdd / 2:g} V) show what a 3.3 V supply would allow: {', '.join(f"gain {G:g}: {min((n for n in mos_all if designs[n][G] and mos_all[n].family == 'hv'), key=lambda n: designs[n][G]['min_i']['ID'])} with {eng(min(designs[n][G]['min_i']['ID'] for n in mos_all if designs[n][G] and mos_all[n].family == 'hv'), 'A')}" for G in GAINS)}.
     """)
     star = chosen[GAINS[0]]
     star_names = sorted({c for c in chosen.values()})
@@ -217,7 +220,7 @@ def main():
         for target, r in zip(FT_TARGETS, t37[n]):
             if r:
                 rows37.append([target, r["gm_id"], r["jd"] * 1e-6 * 1e6, r["gain"], r["L"] * 1e6, r["VGS"], "L limit" if r["at_L_limit"] else ""])
-        rep.table(["fT (GHz)", "gm/ID (S/A)", "JD (µA/µm)", "max abs(Av0)", "L (µm)", "VGS (V)", ""], rows37,
+        rep.table(["fT (GHz)", "gm/ID (S/A)", "JD (µA/µm)", "max abs(Av0)", "L (µm)", "VGS (V)", "Note"], rows37,
                   caption=f"{n}: the largest gain on each fT contour (the book's Table 3.7); the rows at L limit end at the longest length of the search, {L_STUDY_MAX * 1e6:g} µm.")
     fig, ax = figure()
     for n in mos_all:
@@ -340,8 +343,8 @@ def main():
         {'not within reach' if lvn['gain'] < min(GAINS) else 'only partly within reach' if lvn['gain'] < max(GAINS) else 'within reach'} of its n-channel counterpart here, and the winners are {', '.join(sorted({c for c in chosen.values()}))}.
         {' '.join(f"For gain {G:g} the choice is {chosen[G]}." for G in GAINS)}
         The book's maximum-gain design at fT = 1 GHz is at gm/ID = 20 S/A; the row of Table 3.7 of {chosen[GAINS[0]]} for 1 GHz is at gm/ID = {t37[chosen[GAINS[0]]][i1]['gm_id']:.1f} S/A. The minimum-current designs are at the
-        weak-inversion end of the contour, as in the book (gm/ID 28.5 and 27.0 S/A): here {', '.join(f"{designs[chosen[G]][G]['min_i']['gm_id']:.1f}" for G in GAINS)} S/A. No specification is scaled: every device that
-        reaches the gain at fT = 1 GHz is a candidate: {sum(1 for n in mos_all if designs[n][GAINS[0]])} of the four do for gain {GAINS[0]:g} and {sum(1 for n in mos_all if designs[n][GAINS[1]])} for gain {GAINS[1]:g}.
+        weak-inversion end of the contour, as in the book (gm/ID 28.5 and 27.0 S/A): here {', '.join(f"{designs[chosen[G]][G]['min_i']['gm_id']:.1f}" for G in GAINS)} S/A. No specification is scaled: every LV device that
+        reaches the gain at fT = 1 GHz is a candidate: {sum(1 for n in mos_all if designs[n][GAINS[0]] and mos_all[n].family == 'lv')} of the two do for gain {GAINS[0]:g} and {sum(1 for n in mos_all if designs[n][GAINS[1]] and mos_all[n].family == 'lv')} for gain {GAINS[1]:g}.
     """)
 
     for G in GAINS:

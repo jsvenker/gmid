@@ -176,9 +176,12 @@ def main():
         d["ok"] = not reasons
         rows[n] = {"L (µm)": d["L"] * 1e6, "gm (mS)": d["gm"] * 1e3, "ID (µA)": d["ID"] * 1e6, "W (µm)": d["W"] * 1e6, "VS (V)": vs, "tail headroom (V)": tail,
                    "VDS (V)": d["vds"], "fp1 (MHz)": d["fp1"] / 1e6, "fp2 (GHz)": d["fp2"] / 1e9, "verdict": "; ".join(reasons)}
-    feasible = [n for n in CANDIDATES if refined[n].get("ok")]
+    feasible = [n for n in CANDIDATES if refined[n].get("ok") and tech.DEVICES[n][0] == "lv"]  # 1.2 V supply: LV devices only
     chosen_name = max(feasible, key=lambda n: refined[n]["fp1"])
     rows[chosen_name]["verdict"] = "fits VSC = 0.7 V; the widest bandwidth at the required gain"
+    for n in rows:  # the book's supply is 1.2 V: an HV device is information only
+        if tech.DEVICES[n][0] == "hv":
+            rows[n]["verdict"] = "; ".join(x for x in ("needs a 3.3 V supply, information only", rows[n]["verdict"]) if x)
     rep.candidates(rows, chosen_name,
                    caption=f"The pair in each device at its shortest channel, gm/ID = {GM_ID:g} S/A, |Av0| = {AV0:g}, RL = {eng(RL, 'Ω')}, RS = {eng(RS, 'Ω')}, CL = {eng(CL, 'F')}, VSC = {VSC} V, "
                            f"VDD = {VDD} V, sized with the true bias (an n-channel pair has its bulk at ground, a p-channel pair its well on the source and the tail source to VDD; "

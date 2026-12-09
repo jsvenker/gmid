@@ -184,8 +184,11 @@ def main():
                       "tail headroom (V)": d["tail"], "VDS1 - VDsat1 (V)": d.get("margin", float("nan")), "abs(Av0)": d.get("gain", float("nan")),
                       "ID (µA)": d.get("ID", float("nan")) * 1e6, "W1 (µm)": d.get("W1", float("nan")) * 1e6, "W2 (µm)": d.get("W2", float("nan")) * 1e6,
                       "verdict": "; ".join(reasons)}
-    chosen_name = max((n for n in PAIRS if designs[n].get("ok")), key=lambda n: designs[n]["gain"])
+    chosen_name = max((n for n in PAIRS if designs[n].get("ok") and not n.endswith("HV")), key=lambda n: designs[n]["gain"])
     rows[chosen_name]["verdict"] = "fits the input common mode; highest gain"
+    for n in rows:  # the book's supply is 1.2 V: an HV pair is information only
+        if n.endswith("HV"):
+            rows[n]["verdict"] = "; ".join(x for x in ("needs a 3.3 V supply, information only", rows[n]["verdict"]) if x)
     rep.candidates(rows, chosen_name,
                    caption=f"Each pair polarity and supply family sized as the book does: Example 3.6's gain locus (|Av0| = {GAIN_FRACTION:.3f} of the largest IGS gain at fT = {FO_MIN} fu, VDS = 0.6 V) "
                            f"gives L1 and gm/ID of the pair at maximum fan-out; the mirror has (gm/ID)2 = {GM_ID2:g} S/A and L2 = {L2 * 1e6:g} µm; "

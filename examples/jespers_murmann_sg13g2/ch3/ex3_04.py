@@ -130,7 +130,9 @@ def main():
 
     rep.heading("Device choice")
     feas = [n for n, s in studies.items() if s["feasible"]]
-    chosen_i = max(feas, key=lambda n: studies[n]["i"]["ft"])
+    lv_feas = [n for n in feas if mos_all[n].family == "lv"]  # the book's 1.2 V supply: only LV devices can be chosen
+    chosen_i = max(lv_feas, key=lambda n: studies[n]["i"]["ft"])
+    hv_best_i = max((n for n in feas if mos_all[n].family == "hv"), key=lambda n: studies[n]["i"]["ft"], default=None)
     ft_best = studies[chosen_i]["i"]["ft"]
     ft_ii = 0.8 * ft_best
     ii = {n: option_ii(mos_all[n], studies[n], ft_ii) for n in feas}
@@ -138,14 +140,14 @@ def main():
     gm_i, gm_ii = 2 * np.pi * (ft_best / FO) * CL, 2 * np.pi * (ft_ii / FO) * CL
     for n, v in ii.items():
         v["ID"] = gm_ii / v["g"]
-    chosen_ii = min(ii, key=lambda n: ii[n]["ID"])
+    chosen_ii = min((n for n in ii if mos_all[n].family == "lv"), key=lambda n: ii[n]["ID"])
     rows = {}
     for name, s in studies.items():
         mos = mos_all[name]
         if not s["feasible"]:
             rows[name] = {"VDS (V)": mos.vdd / 2, "(i) fT (GHz)": float("nan"), "(i) fu (MHz)": float("nan"), "(i) gm/ID (S/A)": float("nan"), "(i) L (µm)": float("nan"), "(i) ID (µA)": float("nan"),
                           "(ii) gm/ID (S/A)": float("nan"), "(ii) L (µm)": float("nan"), "(ii) ID (µA)": float("nan"),
-                          "verdict": f"abs(Av0) = {GAIN:g} not reached (best {s['gain_max']:.0f})"}
+                          "verdict": ("needs a 3.3 V supply, information only; " if mos.family == "hv" else "") + f"abs(Av0) = {GAIN:g} not reached (best {s['gain_max']:.0f})"}
             continue
         i = s["i"]
         row = {"VDS (V)": mos.vdd / 2, "(i) fT (GHz)": i["ft"] / 1e9, "(i) fu (MHz)": i["ft"] / FO / 1e6, "(i) gm/ID (S/A)": i["g"], "(i) L (µm)": i["L"] * 1e6,
@@ -156,19 +158,19 @@ def main():
         else:
             row.update({"(ii) gm/ID (S/A)": float("nan"), "(ii) L (µm)": float("nan"), "(ii) ID (µA)": float("nan")})
             note = f"(ii): fT_max below {ft_ii / 1e9:.2f} GHz"
-        row["verdict"] = " ".join(x for x in ("highest fu (i)" if name == chosen_i else "", "least current (ii)" if name == chosen_ii else "", note) if x)
+        row["verdict"] = "needs a 3.3 V supply, information only" if mos.family == "hv" else " ".join(x for x in ("highest fu (i)" if name == chosen_i else "", "least current (ii)" if name == chosen_ii else "", note) if x)
         rows[name] = row
     first = next(n for n in rows if np.isfinite(rows[n]["(i) fT (GHz)"]))
     rows = {first: rows[first], **{k: v for k, v in rows.items() if k != first}}
     rep.candidates(rows, sorted({chosen_i, chosen_ii}),
-                   caption=f"Each device on its abs(Av0) = {GAIN:g} locus: (i) the maximum fT (fu = fT/{FO}, ID from gm = 2π·fu·CL), (ii) the largest gm/ID at fu = 80 % of the best device's maximum, "
+                   caption=f"Each device on its abs(Av0) = {GAIN:g} locus: (i) the maximum fT (fu = fT/{FO}, ID from gm = 2π·fu·CL), (ii) the largest gm/ID at fu = 80 % of the best LV device's maximum, "
                            f"{eng(ft_ii / FO, 'Hz')}. VDS = half the supply; L up to {LMAX_STUDY * 1e6:g} µm.")
     n_lv = studies["sg13_lv_nmos"]
     rep.text(f"""
         (i) {chosen_i} has the highest fT on the gain-{GAIN:g} locus: {ft_best / 1e9:.2f} GHz (fu = {eng(ft_best / FO, 'Hz')}) at gm/ID = {studies[chosen_i]['i']['g']:.2f} S/A and L = {studies[chosen_i]['i']['L'] * 1e6:.3f} µm.
         {'The LV n-channel device reaches a gain of 50 only at L of ' + f"{n_lv['L'][n_lv['ok']].min() * 1e6:.1f} µm and more (its gain is at most {n_lv['gain_max']:.0f} up to {LMAX_STUDY * 1e6:g} µm, where its fT is {n_lv['i']['ft'] / 1e9:.3f} GHz at best)." if n_lv['feasible'] else 'The LV n-channel device cannot reach a gain of 50.'}
         (ii) At 80 % of that fu, {eng(ft_ii / FO, 'Hz')}, the least current is {eng(ii[chosen_ii]['ID'], 'A')} in {chosen_ii} (gm/ID = {ii[chosen_ii]['g']:.1f} S/A, L = {ii[chosen_ii]['L'] * 1e6:.3f} µm){'' if chosen_ii == chosen_i else ', a different device from (i)'}.
-        {f"{chosen_i} runs from 3.3 V at VDS = {mos_all[chosen_i].vdd / 2:g} V; with 1.2 V devices only, the best is {max((n for n in feas if '_lv_' in n), key=lambda n: studies[n]['i']['ft'])} with {max(studies[n]['i']['ft'] for n in feas if '_lv_' in n) / 1e9:.2f} GHz." if '_hv_' in chosen_i else ''}
+        Only LV devices are candidates, the book's stage running from 1.2 V. {f"For information, {hv_best_i} (VDS = {mos_all[hv_best_i].vdd / 2:g} V, a 3.3 V part) would reach fT = {studies[hv_best_i]['i']['ft'] / 1e9:.2f} GHz on the gain-{GAIN:g} locus (gm/ID = {studies[hv_best_i]['i']['g']:.1f} S/A, L = {studies[hv_best_i]['i']['L'] * 1e6:.2f} µm)." if hv_best_i else ''}
     """)
 
     rep.heading("Design")
@@ -193,7 +195,7 @@ def main():
     a1.legend(fontsize=8)
     a2.set_xlabel("L (µm)")
     a2.set_ylabel(f"fT (GHz) at abs(Av0) = {GAIN:g}")
-    rep.figure(fig, "devices", "fT on the gain locus against gm/ID (left) and L (right) for the four devices; circles: maximum fT; dotted: 80 % of the best maximum.")
+    rep.figure(fig, "devices", "fT on the gain locus against gm/ID (left) and L (right) for the four devices; circles: maximum fT; dotted: 80 % of the best LV maximum.")
     rep.table(["Option", "Device", "gm/ID (S/A)", "L (nm)", "fu (MHz)", "ID (µA)", "W (µm)", "VGS (V)", "abs(Av0)", "fT (GHz)"],
               [[lab, d["name"], d["g"], d["L"] * 1e9, d["fu"] / 1e6, d["ID"] * 1e6, d["W"] * 1e6, d["VGS"], d["gain"], d["ft"] / 1e9] for lab, d in (("(i) max fu", di), ("(ii) min current, 80 % fu", dj))],
               caption="Design and sizing parameters (the book's Table 3.4).")
@@ -228,7 +230,6 @@ def main():
         In the book one device gives both options, with a gain-50 locus that reaches down to L = 150 nm and a maximum fT at 250 nm (Lmin 60 nm). Here the loci differ by device: a gain of {GAIN:g} needs
         L = {n_lv['L'][n_lv['ok']].min() * 1e6:.1f} µm or more in the n-channel LV device, whose best fu is then {n_lv['i']['ft'] / FO / 1e6:.0f} MHz, against {studies[chosen_i]['i']['ft'] / FO / 1e6:.0f} MHz for {chosen_i}.
         The maximum of {chosen_i} is {'interior to its locus, at L = ' + f"{studies[chosen_i]['i']['L'] * 1e6:.2f}" + ' µm, above the technology minimum, as in the book' if interior else 'at the shortest L'}.
-        {f"{chosen_i} is a 3.3 V device (VDS = {mos_all[chosen_i].vdd / 2:g} V): the table gives the LV devices for the 1.2 V case." if '_hv_' in chosen_i else ''}
         The simulated fu is {abs(100 * (sims['i']['fu'] / di['fu'] - 1)):.1f} % and {abs(100 * (sims['ii']['fu'] / dj['fu'] - 1)):.1f} % low against the book's 2.7 % and 3.3 %: the same cause (Cdd), here a smaller part of CL.
     """)
 

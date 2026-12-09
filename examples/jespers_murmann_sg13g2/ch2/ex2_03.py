@@ -9,7 +9,7 @@ No device is chosen and nothing is simulated: the comparison is of the basic mod
 
 import numpy as np
 
-from _ekv import ekv_curves, thermal_voltage, xtract
+from _ekv import ekv_curves, thermal_voltage, xtract, xtract_vds
 from bookkit import Report, eng, figure, tech
 
 W_PLOT = 10e-6  # Figure 2.12
@@ -31,7 +31,12 @@ RHO = 0.6
 RHOS = np.linspace(0.2, 0.9, 15)
 COLORS = ["tab:red", "tab:blue", "tab:green"]
 LINESTYLES = ["-", "--", ":"]
-CORNERS = [("ss", 27), ("tt", 27), ("ff", 27), ("ss", 125), ("ff", -40)]  # Appendix A.1.6
+# Appendix A.1.6; the tables of the HV devices exist for tt at 27 °C, ss at 125 °C and ff at -40 °C only
+CORNERS = {
+    "lv": [("ss", 27), ("tt", 27), ("ff", 27), ("ss", 125), ("ff", -40)],
+    "hv": [("tt", 27), ("ss", 125), ("ff", -40)],
+}
+VDS_SWEEP = np.linspace(0.25, 1.0, 7)  # of the supply, for the derivatives with respect to VDS; 0.5 is the third point
 
 
 def curves(mos, L, vds):
@@ -107,7 +112,7 @@ def main():
         W = {W_PLOT * 1e6:g} µm as in Figure 2.12 (1 µm in Figure 2.13b).
     """)
 
-    results, rows_params, rows_diag, rows_vds, rows_rho = {}, [], [], [], []
+    results, rows_params, rows_diag, rows_vds, rows_rho, rows_deriv = {}, [], [], [], [], []
     for name in tech.STANDARD:
         mos = tech.device(name)
         ut = thermal_voltage(mos.TEMP)
@@ -116,10 +121,15 @@ def main():
             vgs, jd, g = curves(mos, L * 1e-6, vds_set[0])
             p = extract(mos, L * 1e-6, vds_set[0])
             c = compare_curves(vgs, jd, g, p, ut)
-            p_hi = extract(mos, L * 1e-6, vds_set[2])
-            dibl = -(p_hi["vt"] - p["vt"]) / (vds_set[2] - vds_set[0]) * 1e3  # mV/V
-            results[(name, L)] = dict(p=p, dibl=dibl, **c)
+            results[(name, L)] = dict(p=p, **c)
             rows_params.append([short(name), L, p["n"], p["vt"], p["i_s"], p["i_s"] * W_PLOT * 1e6, p["gm_id_max"], p["vgs_o"]])
+            vds_sweep = VDS_SWEEP * mos.vdd
+            sweep = [curves(mos, L * 1e-6, v) for v in vds_sweep]
+            y = xtract_vds(vds_sweep, sweep[0][0], [s_[1] for s_ in sweep], [s_[2] for s_ in sweep], ut)
+            rows_deriv.append([short(name), L, *y[2, [0, 4, 5, 6, 7, 8, 9]]])
+            results[(name, L)]["y"] = y[2]
+            dibl = -y[2, 5] * 1e3  # mV/V, at 50 % of the supply
+            results[(name, L)]["dibl"] = dibl
             rows_diag.append([short(name), L, dibl, c["theta"], c["weak_id"], c["weak_gm"]] + [c[f"d_{x:g}"] for x in GM_ID_POINTS])
         for L in PLOT_L[name]:
             for vds in vds_set:
@@ -141,6 +151,22 @@ def main():
               caption=f"Extracted EKV parameters at VDS = half the supply, VSB = 0, ρ = {RHO} (VT referred to the source, as the book's).", digits=4)
     rep.table(["Device", "L (µm)", "VDS (V)", "n", "VT (V)", "JS (µA/µm)"], rows_vds,
               caption="Dependence on the drain voltage (50, 75 and 100 % of the supply) for the three lengths of the figures.")
+    rep.text(f"""
+        The book's XTRACT, called with a vector of drain voltages, also returns the first and second derivatives of n, VT and ln(JS) with respect
+        to VDS (its y(5) to y(10)), the quantities that describe DIBL and channel-length modulation. `xtract_vds` ports them: the extraction is
+        repeated at {len(VDS_SWEEP)} equally spaced drain voltages from {VDS_SWEEP[0] * 100:.0f} to {VDS_SWEEP[-1] * 100:.0f} % of the supply and the derivatives are taken along VDS
+        (central differences). The table gives them at 50 % of the supply for the shortest of the tabulated lengths and for the others; −dVT/dVDS is the
+        DIBL coefficient and d ln(JS)/dVDS the relative rise of the specific current with drain voltage.
+    """)
+    rep.table(["Device", "L (µm)", "VDS (V)", "dn/dVDS (1/V)", "dVT/dVDS (V/V)", "d ln(JS)/dVDS (1/V)", "d²n/dVDS² (1/V²)", "d²VT/dVDS² (V/V²)", "d² ln(JS)/dVDS² (1/V²)"],
+              rows_deriv, caption="The derivatives y(5) to y(10) of the book's XTRACT at VDS = half the supply, VSB = 0, ρ = 0.6 "
+                                  "(book, 65 nm, L = 60 nm, VDS = 0.6 V: −0.0088, −0.0829 and 0.2175 for the first derivatives).", digits=3)
+    y_n, y_p = results[("sg13_lv_nmos", TABLE_L["sg13_lv_nmos"][0])]["y"], results[("sg13_lv_nmos", TABLE_L["sg13_lv_nmos"][-1])]["y"]
+    rep.text(f"""
+        For the shortest {short('sg13_lv_nmos')} the DIBL coefficient is {-y_n[5] * 1e3:.0f} mV/V (the book's 65 nm device at 60 nm: 83 mV/V) and falls to {-y_p[5] * 1e3:.0f} mV/V at
+        {TABLE_L['sg13_lv_nmos'][-1]:g} µm; n falls by {-y_n[4]:.3f} per volt, against the book's 0.009. d ln(JS)/dVDS is {y_n[6]:.3f} 1/V here against the book's 0.22.
+        At the HV devices dn/dVDS stays within ±{max(abs(v['y'][4]) for k, v in results.items() if len(k) == 2 and k[0].startswith('sg13_hv')):.4f} 1/V, so their parameters shift with VDS through VT and JS.
+    """)
 
     # --- figures 2.12, 2.13 ---------------------------------------------------------------------
     fig, axes = figure(2, 2, size=(11, 8))
@@ -195,9 +221,11 @@ def main():
         mos = tech.device(name)
         ut = thermal_voltage(mos.TEMP)
         L = PLOT_L[name][1]
+        jd_min = np.inf
         for color, f in zip(COLORS, VDS_FRACTIONS):
             vds = f * mos.vdd
             vgs, jd, g = curves(mos, L * 1e-6, vds)
+            jd_min = min(jd_min, float(np.min(jd[jd > 0])))
             p = extract(mos, L * 1e-6, vds)
             c = ekv_curves(p["n"], p["vt"], p["i_s"], ut, np.logspace(-4, 2, 400))
             a1.plot(vgs, g, color=color, label=f"table, VDS = {vds:g} V")
@@ -206,7 +234,7 @@ def main():
             a2.plot(np.log10(c["id"]), c["gm_id"], "--", color="black", linewidth=0.8)
         a1.set_xlim(0, mos.vdd)
         a1.set_ylim(0, 35)
-        a2.set_xlim(-8, 0)
+        a2.set_xlim(np.floor(np.log10(jd_min)), 0)
         a2.set_ylim(0, 35)
         a1.set_title(f"{short(name)}, L = {L:g} µm", fontsize=9)
         a1.set_xlabel("VGS (V)")
@@ -283,7 +311,7 @@ def main():
     # --- where and why they differ --------------------------------------------------------------
     rep.table(["Device", "L (µm)", "DIBL, -dVT/dVDS (mV/V)", "θ (1/V)", "weak: max abs dID (%)", "weak: max abs d(gm/ID) (%)"]
               + [f"dID at gm/ID = {x:g} (%)" for x in GM_ID_POINTS], rows_diag,
-              caption=f"DIBL (VT at 100 % against 50 % of the supply), the strong-inversion mobility reduction θ of the table relative to the model, the weak-inversion "
+              caption=f"DIBL (−dVT/dVDS at 50 % of the supply, from the VDS sweep), the strong-inversion mobility reduction θ of the table relative to the model, the weak-inversion "
                       f"differences (q < 0.2 of the model, JD above {JD_FLOOR:g} µA/µm, where the tables show leakage below) and the signed difference of the "
                       f"reconstructed from the tabulated ID where the table's gm/ID is 15, 8, 5 and 3 S/A (VDS = half the supply; EKV above the table is positive).", digits=3)
     def r(name, L):
@@ -328,7 +356,7 @@ def main():
     # --- corners (Appendix A.1.6) ---------------------------------------------------------------
     rows_corner = []
     for name in tech.STANDARD:
-        for corner, temperature in CORNERS:
+        for corner, temperature in CORNERS[tech.DEVICES[name][0]]:
             mos = tech.device(name, corner, temperature)
             ut = thermal_voltage(mos.TEMP)
             L = TABLE_L[name][0] * 1e-6
@@ -336,14 +364,14 @@ def main():
             beta = p["i_s"] * 1e-6 / (2 * p["n"] * ut ** 2) * 1e3  # mA/V^2 for W = 1 µm... per µm of width
             rows_corner.append([short(name), f"{corner}, {temperature} °C", mos.TEMP, p["n"], p["vt"], p["i_s"], beta])
     rep.table(["Device", "Corner", "T (K)", "n", "VT (V)", "JS (µA/µm)", "β = JS/(2nUT²) (mA/V², W = 1 µm)"], rows_corner,
-              caption="Appendix A.1.6 for the IHP devices: slow, nominal and fast at 27 °C, slow and hot, fast and cold, at the shortest length and VDS = half the supply.")
-    nominal = {r[0]: r for r in rows_corner if r[1].startswith("tt")}
-    slow = {r[0]: r for r in rows_corner if r[1] == "ss, 27 °C"}
-    fast = {r[0]: r for r in rows_corner if r[1] == "ff, 27 °C"}
+              caption="Appendix A.1.6 for the IHP devices: slow, nominal and fast at 27 °C (LV only, the HV tables exist for three conditions), slow and hot, fast and cold, at the shortest length and VDS = half the supply.")
+    nominal = {r[0]: r for r in rows_corner if r[1] == "tt, 27 °C"}
+    slow = {r[0]: r for r in rows_corner if r[1] == "ss, 125 °C"}
+    fast = {r[0]: r for r in rows_corner if r[1] == "ff, -40 °C"}
     rep.text(" ".join(
-        f"{n}: VT {1e3 * (slow[n][4] - nominal[n][4]):+.0f} mV and β {100 * (slow[n][6] / nominal[n][6] - 1):+.0f} % in the slow corner, VT {1e3 * (fast[n][4] - nominal[n][4]):+.0f} mV and β {100 * (fast[n][6] / nominal[n][6] - 1):+.0f} % in the fast corner."
+        f"{n}: VT {1e3 * (slow[n][4] - nominal[n][4]):+.0f} mV and β {100 * (slow[n][6] / nominal[n][6] - 1):+.0f} % in the slow and hot corner (ss, 125 °C), VT {1e3 * (fast[n][4] - nominal[n][4]):+.0f} mV and β {100 * (fast[n][6] / nominal[n][6] - 1):+.0f} % in the fast and cold one (ff, -40 °C)."
         for n in nominal
-    ) + " As in the book's Table A.1.1, the slow corner has the higher threshold and the smaller current factor.")
+    ) + " Both include the temperature, the only pair of corners that all four devices have. As in the book's Table A.1.1, the slow side has the higher threshold and the smaller current factor.")
 
     rep.heading("Differences from the book")
     rep.text(f"""

@@ -54,6 +54,9 @@ def main():
         reference point on the strong-inversion side of the maximum, qo = M/(gm/ID)o - 1 (A.1.6),
         VPo = UT(2(qo-1) + ln qo) (A.1.2), VT = VGSo - n·VPo (A.1.7), io = qo² + qo (A.1.1) and IS = IDo/io (A.1.8).
         It runs on the CSM's ID and gm/ID of Example 2.1 (2001 points, VGS = 0 to 2 V).
+        The book's XTRACT also returns the derivatives of n, VT and ln(IS) with respect to VDS (its y(5) to y(10), for DIBL
+        and channel-length modulation); the CSM has a single drain voltage (saturation, no CLM) and this example
+        does not use them. Example 2.3 does, with `xtract_vds`.
     """)
     vgs, current, gm_id = csm_characteristics(csm)
     p = xtract(vgs, current, gm_id, ut, gm_id_ref=GM_ID_REFERENCE)

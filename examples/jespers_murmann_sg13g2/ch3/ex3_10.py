@@ -103,7 +103,7 @@ def main():
             best = float(np.nanmax(m.lookup("GM_CGG", L=m.lmin, VDS=VDD / 2))) / (2 * np.pi)
             rows[name] = {"L (µm)": float("nan"), "VDS (V)": float("nan"), "gm/ID (S/A)": float("nan"), "abs(Av0)": float("nan"), "ID (µA)": float("nan"),
                           "W (µm)": float("nan"), "R (kΩ)": float("nan"), "VGS (V)": float("nan"), "VDS - VDsat (V)": float("nan"),
-                          "verdict": f"fT = {eng(FT, 'Hz')} not reached (best {eng(best, 'Hz', 3)})"}
+                          "verdict": ("needs a 3.3 V supply, information only; " if m.family == "hv" else "") + f"fT = {eng(FT, 'Hz')} not reached (best {eng(best, 'Hz', 3)})"}
             continue
         rows[name] = {"L (µm)": d["Lopt"] * 1e6, "VDS (V)": d["VDS"], "gm/ID (S/A)": d["gm_id1"], "abs(Av0)": d["gain_max"], "ID (µA)": d["ID"] * 1e6,
                       "W (µm)": d["W"] * 1e6, "R (kΩ)": d["R"] * 1e-3, "VGS (V)": d["VGS"], "VDS - VDsat (V)": d["VDS"] - d["vdsat"], "verdict": ""}
@@ -117,7 +117,7 @@ def main():
         if name == chosen_name:
             rows[name]["verdict"] = "highest gain at fT = FO fu among the standard 1.2 V devices"
         elif "_hv_" in name:
-            rows[name]["verdict"] = f"3.3 V device at {VDD} V: {gain_ratio}, ID = {eng(d['ID'], 'A', 3)}, VGS = {d['VGS']:.2f} V, W = {eng(d['W'], 'm', 3)}; not a candidate"
+            rows[name]["verdict"] = f"needs a 3.3 V supply, information only (here run at {VDD} V): {gain_ratio}, ID = {eng(d['ID'], 'A', 3)}, VGS = {d['VGS']:.2f} V, W = {eng(d['W'], 'm', 3)}"
         elif "_rf_" in name:
             rows[name]["verdict"] = f"{gain_ratio} from the RF model's smaller tabulated capacitances (RF layout); the standard device meets the specification"
         else:

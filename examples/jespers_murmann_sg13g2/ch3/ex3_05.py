@@ -8,7 +8,7 @@ gm = 24.4 nS, fu = 3.82 kHz, VGS = 128 mV; SPICE gain 145, gm/ID 30.5, fT 442 kH
 import numpy as np
 
 from _igs_tradeoff import COLORS, SHORT, crossing, devices, simulate_igs
-from bookkit import Report, eng, figure
+from bookkit import Report, eng, figure, tech
 
 ID = 0.8e-9
 CL = 1e-12
@@ -44,7 +44,7 @@ def main():
 
     rep.heading("Device choice")
     designs = {n: design(mos_all[n], jd, L_need[n]) for n in mos_all if np.isfinite(L_need[n])}
-    chosen = min(designs, key=lambda n: W_MIN * designs[n]["L"])
+    chosen = min((n for n in designs if mos_all[n].family == "lv"), key=lambda n: W_MIN * designs[n]["L"])  # 1.2 V supply: LV devices only
     rows = {}
     for n, mos in mos_all.items():
         d = designs.get(n)
@@ -61,6 +61,9 @@ def main():
         }
     first = chosen
     rows = {first: rows[first], **{k: v for k, v in rows.items() if k != first}}
+    for n in rows:  # the book's supply is 1.2 V: an HV device is information only
+        if tech.DEVICES[n][0] == "hv":
+            rows[n]["verdict"] = "; ".join(x for x in ("needs a 3.3 V supply, information only", rows[n]["verdict"]) if x)
     rep.candidates(rows, chosen, caption=f"Each device at ID = {eng(ID, 'A')} and W = {W_MIN * 1e6:g} µm (JD = {jd:.2e} A/m), VDS = half the supply: the L for a gain of {GAIN:g}.")
     d = designs[chosen]
     mos = mos_all[chosen]

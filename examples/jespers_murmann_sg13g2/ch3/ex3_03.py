@@ -117,8 +117,10 @@ def main():
 
     rep.heading("Device choice")
     feas = [n for n, s in studies.items() if s["feasible"]]
-    chosen_i = max(feas, key=lambda n: studies[n]["i"]["gain"])
-    chosen_ii = min(feas, key=lambda n: studies[n]["j"]["ID"])
+    lv_feas = [n for n in feas if mos_all[n].family == "lv"]  # the book's 1.2 V supply: only LV devices can be chosen
+    chosen_i = max(lv_feas, key=lambda n: studies[n]["i"]["gain"])
+    chosen_ii = min(lv_feas, key=lambda n: studies[n]["j"]["ID"])
+    hv_best_i = max((n for n in feas if mos_all[n].family == "hv"), key=lambda n: studies[n]["i"]["gain"], default=None)
     rows = {}
     for name, s in studies.items():
         if s["feasible"]:
@@ -126,28 +128,28 @@ def main():
                 "VDS (V)": mos_all[name].vdd / 2,
                 "(i) max gain": s["i"]["gain"], "(i) gm/ID (S/A)": s["i"]["g"], "(i) L (µm)": s["i"]["L"] * 1e6, "(i) ID (µA)": s["i"]["ID"] * 1e6,
                 "(ii) gm/ID (S/A)": s["j"]["g"], "(ii) L (µm)": s["j"]["L"] * 1e6, "(ii) ID (µA)": s["j"]["ID"] * 1e6, "(ii) gain": s["j"]["gain"],
-                "verdict": " ".join(x for x in ("best gain (i)" if name == chosen_i else "", "least current (ii)" if name == chosen_ii else "") if x),
+                "verdict": "needs a 3.3 V supply, information only" if mos_all[name].family == "hv" else
+                           " ".join(x for x in ("best gain (i)" if name == chosen_i else "", "least current (ii)" if name == chosen_ii else "") if x),
             }
         else:
             rows[name] = {k: float("nan") for k in ("VDS (V)", "(i) max gain", "(i) gm/ID (S/A)", "(i) L (µm)", "(i) ID (µA)", "(ii) gm/ID (S/A)", "(ii) L (µm)", "(ii) ID (µA)", "(ii) gain")}
             rows[name]["VDS (V)"] = mos_all[name].vdd / 2
-            rows[name]["verdict"] = f"fT = {FT / 1e9:g} GHz not reached (best {s['ft_best'] / 1e9:.1f} GHz at the shortest L)"
+            rows[name]["verdict"] = ("needs a 3.3 V supply, information only; " if mos_all[name].family == "hv" else "") + f"fT = {FT / 1e9:g} GHz not reached (best {s['ft_best'] / 1e9:.1f} GHz at the shortest L)"
     first = next(iter(rows))
     if not np.isfinite(rows[first]["(i) max gain"]):
         rows = {first: rows[first], **{k: v for k, v in rows.items() if k != first}}
     rep.candidates(rows, [chosen_i] if chosen_i == chosen_ii else [chosen_i, chosen_ii],
                    caption=f"Each device on its fT = {FT / 1e9:g} GHz locus (L from its shortest, gm/ID from the tables): (i) the maximum of the gain, (ii) the largest gm/ID, which is the smallest current "
                            f"for gm = {eng(gm, 'S')}. VDS = half the supply.")
-    best_lv = max((n for n in feas if "_lv_" in n), key=lambda n: studies[n]["i"]["gain"])
     rep.text(f"""
-        Two criteria, one per option. (i) Maximum gain at fT = {FT / 1e9:g} GHz: {chosen_i} reaches {studies[chosen_i]['i']['gain']:.1f}, at gm/ID = {studies[chosen_i]['i']['g']:.2f} S/A and L = {studies[chosen_i]['i']['L'] * 1e6:.3f} µm;
-        the best 1.2 V device is {best_lv} with {studies[best_lv]['i']['gain']:.1f} (gm/ID = {studies[best_lv]['i']['g']:.1f} S/A, L = {studies[best_lv]['i']['L'] * 1e6:.3f} µm).
+        Two criteria, one per option, among the LV devices, the only ones that work from the book's 1.2 V supply. (i) Maximum gain at fT = {FT / 1e9:g} GHz: {chosen_i} reaches {studies[chosen_i]['i']['gain']:.1f},
+        at gm/ID = {studies[chosen_i]['i']['g']:.2f} S/A and L = {studies[chosen_i]['i']['L'] * 1e6:.3f} µm.
         (ii) Minimum current: {chosen_ii} with ID = {eng(studies[chosen_ii]['j']['ID'], 'A')} (gm/ID = {studies[chosen_ii]['j']['g']:.1f} S/A, the largest that still gives fT = {FT / 1e9:g} GHz,
         at its shortest L = {studies[chosen_ii]['j']['L'] * 1e6:.2f} µm). {'The HV p-channel device does not reach fT = ' + f'{FT / 1e9:g} GHz at any gm/ID or L ' + f"(best {studies['sg13_hv_pmos']['ft_best'] / 1e9:.1f} GHz). " if not studies['sg13_hv_pmos']['feasible'] else ''}
-        {f"{chosen_i} is a 3.3 V device running at VDS = {mos_all[chosen_i].vdd / 2:g} V: its gain advantage comes with a supply the book's 1.2 V design does not have, and for a 1.2 V supply the best device of (i) is {best_lv}." if "_hv_" in chosen_i else ""}
+        {f"For information, {hv_best_i} (VDS = {mos_all[hv_best_i].vdd / 2:g} V, a 3.3 V part) would reach a gain of {studies[hv_best_i]['i']['gain']:.1f} in option (i), at gm/ID = {studies[hv_best_i]['i']['g']:.1f} S/A and L = {studies[hv_best_i]['i']['L'] * 1e6:.2f} µm with ID = {eng(studies[hv_best_i]['i']['ID'], 'A')}; it is not a choice for a 1.2 V stage." if hv_best_i else ""}
         {f"The two options need different devices: the minimum-current point is the largest gm/ID at which fT = {FT / 1e9:g} GHz is still reached, which is at the shortest length of the fastest device." if chosen_i != chosen_ii else ""}
     """)
-    rep.text(f"No specification is scaled: fT = {FT / 1e9:g} GHz is reached by {len(feas)} of the 4 devices ({', '.join(feas)}).")
+    rep.text(f"No specification is scaled: fT = {FT / 1e9:g} GHz is reached by {len(feas)} of the 4 devices ({', '.join(feas)}), {len(lv_feas)} of them LV.")
 
     rep.heading("Design")
     figs = {}

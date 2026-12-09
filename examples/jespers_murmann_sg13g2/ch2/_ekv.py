@@ -159,3 +159,24 @@ def xtract(vgs, current, gm_id, ut, rho=0.6, gm_id_ref=None):
     i_o = float(i_of_q(q_o))
     return dict(n=n, vt=float(vt), i_s=id_o / i_o, rho=float(rho), gm_id_max=float(m), vgs_max=float(vgs[k]),
                 vgs_o=float(vgs_o), id_o=id_o, gm_id_o=float(wanted), q_o=q_o, vp_o=vp_o, i_o=i_o)
+
+
+def xtract_vds(vds, vgs, currents, gm_ids, ut, rho=0.6):
+    """The book's XTRACT for a vector of drain voltages (Section A.1.3): one extraction per VDS
+    and the derivatives of n, VT and ln(JS) with respect to VDS, which it returns as y(5) to
+    y(10). `vds` is increasing and equally spaced; `currents` and `gm_ids` hold the saturated ID(VGS)
+    and gm/ID(VGS) of each VDS in a row (the same VGS in every row, as in a table).
+
+    Returns an array with one row per VDS: [VDS, n, VT, IS, dn/dVDS, dVT/dVDS, d ln(IS)/dVDS,
+    d2n/dVDS2, d2VT/dVDS2, d2 ln(IS)/dVDS2]. The first derivative is the central difference
+    (one-sided at the ends), the second one the same applied twice, with second-order accurate ends; the
+    DIBL coefficient is -y(6) and the channel-length modulation shows in y(7).
+    """
+    vds = np.asarray(vds, dtype=float)
+    p = [xtract(vgs, i, g, ut, rho=rho) for i, g in zip(currents, gm_ids)]
+    n = np.array([x["n"] for x in p])
+    vt = np.array([x["vt"] for x in p])
+    ln_is = np.log([x["i_s"] for x in p])
+    first = [np.gradient(a, vds, edge_order=2) for a in (n, vt, ln_is)]
+    second = [np.gradient(d, vds, edge_order=2) for d in first]
+    return np.column_stack([vds, n, vt, np.exp(ln_is), *first, *second])
