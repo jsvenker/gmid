@@ -1,9 +1,9 @@
-"""Joins the examples' sections (out/ex*.md) into out/report.md and out/report.html.
+"""Joins the examples' sections (out/ex*.md) into out/report.md, out/report.html and out/report.pdf.
 
     ./kit python3 make_report.py
 
-The HTML holds its figures and style; to get a PDF, print it with Chrome:
-    chrome --headless --no-pdf-header-footer --print-to-pdf=out/report.pdf out/report.html
+The HTML holds its figures and style (pandoc); the PDF is that HTML printed by a headless
+Chromium (Playwright, which setup_toolchain.sh installs; without it there is no PDF).
 Examples without a section are listed at the end of the report.
 """
 
@@ -101,10 +101,28 @@ def main():
          "--metadata", "title=The design examples of Jespers and Murmann on IHP SG13G2", "-o", "report.html"],
         cwd=OUT, check=True,
     )
+    printed = print_pdf(os.path.join(OUT, "report.html"), os.path.join(OUT, "report.pdf"))
     done = sum(len(v) for v in EXAMPLES.values()) - len(missing)
-    print(f"out/report.md and out/report.html: {done} of {sum(len(v) for v in EXAMPLES.values())} examples"
+    print(f"out/report.md, out/report.html{', out/report.pdf' if printed else ''}: "
+          f"{done} of {sum(len(v) for v in EXAMPLES.values())} examples"
           + (f"; missing {', '.join(missing)}" if missing else ""))
     return 0
+
+
+def print_pdf(html, pdf):
+    """Prints the HTML to A4 pages with a headless Chromium; False when Playwright is missing."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return False
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.goto("file://" + os.path.abspath(html))
+        page.pdf(path=pdf, format="A4", print_background=True,
+                 margin={"top": "15mm", "bottom": "15mm", "left": "12mm", "right": "12mm"})
+        browser.close()
+    return True
 
 
 if __name__ == "__main__":

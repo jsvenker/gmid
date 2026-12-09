@@ -6,6 +6,8 @@
 #   $GMID_EDA/IHP-Open-PDK   the PDK's ngspice models and Verilog-A sources (a sparse clone),
 #                            with the Verilog-A models compiled to OSDI by OpenVAF-reloaded
 #   $GMID_VENV               Python 3.12 with numpy, scipy, matplotlib, pytest, PyMuPDF and mosplot
+#   $GMID_EDA/pandoc         pandoc (make_report.py's HTML)
+#   $GMID_EDA/ms-playwright  a headless Chromium for Playwright (make_report.py's PDF)
 #
 # GMID_EDA defaults to ~/work/eda, GMID_VENV to ~/work/gmid_venv. Steps already done are skipped.
 set -euo pipefail
@@ -13,6 +15,7 @@ set -euo pipefail
 NGSPICE=47
 OPENVAF=v24.0.2mob
 PYTHON=cpython-3.12.16+20261208
+PANDOC=3.14
 
 eda=${GMID_EDA:-$HOME/work/eda}
 venv=${GMID_VENV:-$HOME/work/gmid_venv}
@@ -21,8 +24,8 @@ mkdir -p "$eda/src"
 cd "$eda"
 
 case "$(uname -s)-$(uname -m)" in
-	Darwin-arm64) openvaf_build=macos-aarch64 python_build=aarch64-apple-darwin ;;
-	Linux-x86_64) openvaf_build=linux-x86_64 python_build=x86_64-unknown-linux-gnu ;;
+	Darwin-arm64) openvaf_build=macos-aarch64 python_build=aarch64-apple-darwin pandoc_build=arm64-macOS.zip ;;
+	Linux-x86_64) openvaf_build=linux-x86_64 python_build=x86_64-unknown-linux-gnu pandoc_build=linux-amd64.tar.gz ;;
 	*) echo "no prebuilt OpenVAF-reloaded and Python for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
 
@@ -71,6 +74,22 @@ if [ ! -x "$venv/bin/python3" ]; then
 	"$venv/bin/pip" -q install -e "$root"
 fi
 
+if [ ! -x pandoc/bin/pandoc ]; then
+	fetch "pandoc.$pandoc_build" "https://github.com/jgm/pandoc/releases/download/$PANDOC/pandoc-$PANDOC-$pandoc_build"
+	rm -rf src/pandoc_unpacked && mkdir -p src/pandoc_unpacked pandoc
+	case "$pandoc_build" in
+		*.zip) (cd src/pandoc_unpacked && unzip -q "../pandoc.$pandoc_build") ;;
+		*) tar xzf "src/pandoc.$pandoc_build" -C src/pandoc_unpacked ;;
+	esac
+	mv src/pandoc_unpacked/*/* pandoc/
+fi
+
+if [ ! -d ms-playwright ]; then
+	"$venv/bin/pip" -q install playwright
+	PLAYWRIGHT_BROWSERS_PATH="$eda/ms-playwright" "$venv/bin/python3" -m playwright install chromium-headless-shell
+fi
+
 echo "ngspice: $("$eda/ngspice/bin/ngspice" --version | grep -m1 -o 'ngspice-[0-9.]*')"
 echo "OSDI models: $(ls "$pdk/ngspice/osdi" | tr '\n' ' ')"
 echo "Python: $("$venv/bin/python3" -V)"
+echo "pandoc: $("$eda/pandoc/bin/pandoc" --version | head -1)"

@@ -20,7 +20,8 @@ venv=${GMID_VENV:-$HOME/work/gmid_venv}
 export PDK_ROOT=${PDK_ROOT:-$eda/IHP-Open-PDK} PDK=${PDK:-ihp-sg13g2}
 export SPICE_USERINIT_DIR=$PDK_ROOT/$PDK/libs.tech/ngspice
 export GMID_LUTS=${GMID_LUTS:-$HOME/work/gmid_luts}
-export PATH=$venv/bin:$eda/ngspice/bin:$PATH
+export PLAYWRIGHT_BROWSERS_PATH=${PLAYWRIGHT_BROWSERS_PATH:-$eda/ms-playwright}
+export PATH=$venv/bin:$eda/ngspice/bin:$eda/pandoc/bin:$PATH
 export PYTHONPATH=$root/src:$here${PYTHONPATH:+:$PYTHONPATH}
 export PYTHONDONTWRITEBYTECODE=1 MPLBACKEND=Agg
 
