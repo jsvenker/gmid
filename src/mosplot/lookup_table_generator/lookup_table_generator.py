@@ -53,6 +53,7 @@ class LookupTableGenerator:
         # Store general and grid information.
         lookup_table["description"] = self.description
         lookup_table["simulator"] = self.simulator.__class__.__name__
+        lookup_table["temperature"] = self.simulator.temperature
         lookup_table["parameter_names"] = parameters_to_save
         lookup_table["device_parameters"] = device_parameters
         for transistor_name, sweep in self.model_sweeps.items():
@@ -62,7 +63,7 @@ class LookupTableGenerator:
             lookup_table[transistor_name]["vds"] = sweep_axis(sweep.vds)
             lookup_table[transistor_name]["vbs"] = sweep_axis(sweep.vbs)
             lookup_table[transistor_name]["length"] = np.array(sweep.length)
-            lookup_table[transistor_name]["model_name"] = transistor_name
+            lookup_table[transistor_name]["model_name"] = sweep.model or transistor_name
             lookup_table[transistor_name]["parameter_names"] = parameters_to_save
             lookup_table[transistor_name]["device_parameters"] = per_transistor_params
 

@@ -43,6 +43,9 @@ class TestUtils:
         assert len(axis) == 121
         assert axis[-1] == pytest.approx(-1.2)
 
+    def test_sweep_axis_of_given_values(self):
+        assert np.array_equal(sweep_axis([0.0, -0.1, -0.3, -1.0]), [0.0, -0.1, -0.3, -1.0])
+
 
 class TestLookupTableCleaner:
     def _table(self):
@@ -164,6 +167,30 @@ class TestParametersToSaveContract:
         sim = NgspiceSimulator(simulator_path="true", mos_spice_symbols=("XM1", "n.xm1.n{model}"), parameters_to_save=["gm"])
         text = list_to_string(sim.setup_dc_simulation(NMOS_SWEEP, "sg13_lv_nmos"))
         assert "save @n.xm1.nsg13_lv_nmos[gm]" in text
+
+    def test_ngspice_psp_noise_and_source_capacitance(self):
+        sim = self._ngspice(["gm", "css", "sth", "sfl"])
+        text = list_to_string(sim.setup_dc_simulation(NMOS_SWEEP, "nch"))
+        assert "save @m1[sid]" in text and "save @m1[sfl]" in text
+        assert "let m_css = @m1[css] + @m1[cgsol] + @m1[cjs]" in text
+        cols = [("@m1[gm]", float), ("@m1[css]", float), ("m_css", float), ("@m1[sid]", float), ("@m1[sfl]", float)]
+        psp = np.array([(1.0, 1e-15, 4e-15, 2e-23, 3e-16)] * 6, dtype=cols)
+        results = sim.extract_parameters([psp], n_vgs=2, n_vds=3)
+        assert np.allclose(results["css"], 4e-15)  # intrinsic plus overlap and junction
+        assert np.allclose(results["sth"], 2e-23) and np.allclose(results["sfl"], 3e-16)
+
+    def test_sweep_names_the_model_of_its_netlist(self):
+        # one model characterized twice (IHP SG13G2: the RF devices are the standard ones with rfmode=1)
+        from mosplot.lookup_table_generator.simulators.spice_simulators.mosfet_simulation import MosfetSimulation
+
+        sweep = TransistorSweep("nmos", (0, 1.2, 0.01), (0, 1.2, 0.06), [0.0, -0.1, -0.4], [1e-6], model="nch")
+        sim = NgspiceSimulator(simulator_path="true", mos_spice_symbols=("XM1", "n.xm1.n{model}"),
+                               parameters_to_save=["gm"], device_parameters={"w": 1e-5, "rfmode": 1})
+        simulation = MosfetSimulation(sim, {"nch_rf": sweep}, 1)
+        text = list_to_string(simulation.get_single_netlist("dc"))
+        assert "XM1 ND NG 0 NB nch L=1e-06 w=1e-05 rfmode=1" in text
+        assert "save @n.xm1.nnch[gm]" in text
+        assert simulation.lookup_table["nch_rf"]["gm"].shape == (1, 3, 121, 21)
 
     def test_ngspice_raw_drops_vectors_the_model_lacks(self, tmp_path):
         # ngspice writes a parameter the model does not have as zeros marked dims=0

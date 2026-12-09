@@ -78,11 +78,13 @@ Available parameters:
 
 | Simulator | Available |
 |---|---|
-| ngspice | `id`, `weff`, `vth`, `vdsat`, `vdssat`, `gm`, `gmbs`, `gds`, `cgg`, `cgs`, `cbg`, `cgd`, `cdd` |
+| ngspice | `id`, `weff`, `vth`, `vdsat`, `vdssat`, `gm`, `gmbs`, `gds`, `cgg`, `cgs`, `cbg`, `cgd`, `cdd`, `css`, `sth`, `sfl` |
 | HSPICE | `id`, `vth`, `vdsat`, `gm`, `gmbs`, `gds`, `cgg`, `cgs`, `cgd`, `cgb`, `cdd`, `css` |
 | Spectre | `id`, `vth`, `vdsat`, `gm`, `gmbs`, `gds`, `cgg`, `cgs`, `cgd`, `cgb`, `cdd`, `css` |
 
-By default everything except `css` is saved. If your model does not expose a
+By default everything except `css` is saved (with ngspice also except `sth` and
+`sfl`, the drain current's thermal noise density and its flicker noise density at
+1 Hz, which PSP reports as `sid` and `sfl`). If your model does not expose a
 parameter, pass the ones you want in `parameters_to_save` rather than editing
 the repo.
 
@@ -115,6 +117,12 @@ pmos_sweep = TransistorSweep(
     length=[130e-9, 180e-9, 250e-9, 500e-9, 1e-6, 2e-6, 5e-6],
 )
 ```
+
+`vbs` may also be a list of the voltages themselves, e.g. close together near zero
+where the threshold voltage bends most and wide apart beyond: `vbs=[0, -0.1, -0.2,
+-0.4, -0.8, -1.2]`. `model="name"` names the model in the netlist when the table
+should hold the device under another key (one model characterized twice, once with
+`device_parameters` that switch an RF layout on, say).
 
 ## 3. Build the table
 

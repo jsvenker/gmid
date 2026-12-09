@@ -66,8 +66,10 @@ class NgspiceSimulator(BaseSimulator):
         symbol = self.probe_name(model)
         v_sign = "-" if sweep.mos_type == "pmos" else ""
         # PSP reports its intrinsic capacitances apart from the overlap (cgsol, cgdol) and
-        # junction (cjd) ones: where the model has those, cgg, cgs, cgd and cdd are the totals
-        # (m_*; cdd with the drain junction), elsewhere (BSIM) the model's own values.
+        # junction (cjd, cjs) ones: where the model has those, cgg, cgs, cgd, cdd and css are
+        # the totals (m_*; cdd and css with their junction), elsewhere (BSIM) the model's own
+        # values. sth and sfl are the drain current's thermal noise density and its flicker
+        # noise density at 1 Hz (A^2/Hz), which PSP reports as sid and sfl.
         self.parameter_table = {
             "id":     ["save i(vds)",             "i(i_vds)"],
             "weff":   [f"save @{symbol}[weff]",   f"v(@{symbol}[weff])"],
@@ -82,6 +84,9 @@ class NgspiceSimulator(BaseSimulator):
             "cbg":    [f"save @{symbol}[cbg]",    f"@{symbol}[cbg]"],
             "cgd":    [f"save @{symbol}[cgd] @{symbol}[cgdol]", ("m_cgd", f"@{symbol}[cgd]")],
             "cdd":    [f"save @{symbol}[cdd] @{symbol}[cgdol] @{symbol}[cjd]", ("m_cdd", f"@{symbol}[cdd]")],
+            "css":    [f"save @{symbol}[css] @{symbol}[cgsol] @{symbol}[cjs]", ("m_css", f"@{symbol}[css]")],
+            "sth":    [f"save @{symbol}[sid]",    (f"@{symbol}[sid]", f"v(@{symbol}[sid])", f"i(@{symbol}[sid])")],
+            "sfl":    [f"save @{symbol}[sfl]",    (f"@{symbol}[sfl]", f"v(@{symbol}[sfl])", f"i(@{symbol}[sfl])")],
         }
         self.parameter_table = self.select_parameters(self.parameter_table)
         vgs_start, vgs_stop, vgs_step = sweep.vgs
@@ -103,6 +108,7 @@ class NgspiceSimulator(BaseSimulator):
             "cgs": f"let m_cgs = @{symbol}[cgs] + @{symbol}[cgsol]",
             "cgd": f"let m_cgd = @{symbol}[cgd] + @{symbol}[cgdol]",
             "cdd": f"let m_cdd = @{symbol}[cdd] + @{symbol}[cgdol] + @{symbol}[cjd]",
+            "css": f"let m_css = @{symbol}[css] + @{symbol}[cgsol] + @{symbol}[cjs]",
         }
         let_lines = [line for p, line in derived_vectors.items() if p in self.parameter_table]
 
