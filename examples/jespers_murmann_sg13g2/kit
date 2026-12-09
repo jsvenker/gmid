@@ -1,0 +1,28 @@
+#!/bin/bash
+# Runs a command in this folder with what the examples need: ngspice with the IHP SG13G2 models
+# (PSP as OSDI), Python with numpy, scipy, matplotlib and this clone's mosplot and bookkit, and
+# the lookup tables:
+#
+#   ./kit python3 ch3/ex3_01.py          one example
+#   ./kit python3 -m pytest -q ../../tests/test_lookup_device.py
+#
+# Where they are (setup_toolchain.sh builds the first two there):
+#   GMID_EDA    ngspice in $GMID_EDA/ngspice, the PDK in $GMID_EDA/IHP-Open-PDK   (~/work/eda)
+#   GMID_VENV   the Python environment                                            (~/work/gmid_venv)
+#   GMID_LUTS   the folders of lookup tables, ":"-separated                        (~/work/gmid_luts)
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+eda=${GMID_EDA:-$HOME/work/eda}
+venv=${GMID_VENV:-$HOME/work/gmid_venv}
+
+export PDK_ROOT=${PDK_ROOT:-$eda/IHP-Open-PDK} PDK=${PDK:-ihp-sg13g2}
+export SPICE_USERINIT_DIR=$PDK_ROOT/$PDK/libs.tech/ngspice
+export GMID_LUTS=${GMID_LUTS:-$HOME/work/gmid_luts}
+export PATH=$venv/bin:$eda/ngspice/bin:$PATH
+export PYTHONPATH=$root/src:$here${PYTHONPATH:+:$PYTHONPATH}
+export PYTHONDONTWRITEBYTECODE=1 MPLBACKEND=Agg
+
+cd "$here"
+exec "$@"
