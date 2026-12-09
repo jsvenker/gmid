@@ -37,6 +37,25 @@ included for amplifiers, current mirrors, and reference circuits; using one in
 a new technology needs only a configuration file with the tables, operating
 conditions, and targets. See [circuit optimization](docs/optimization.md).
 
+## This fork (jsvenker/gmid)
+
+A fork for the open IHP SG13G2 process (PDK `ihp-sg13g2`, PSP 103.6 models in ngspice) and for
+working through *Systematic Design of Analog CMOS Circuits* (Jespers and Murmann, 2017):
+
+- The ngspice generator probes the device inside a subcircuit (`mos_spice_symbols` takes
+  `{model}`), saves total capacitances where PSP reports the overlap and junction parts apart,
+  the source capacitance and the thermal and flicker noise densities, runs each simulation on one
+  thread, and takes the bulk voltages as a list. See [lookup table generation](docs/lookup_tables.md).
+- `mosplot.lookup.Device` reads a table the way the book's `lookup` and `lookupVGS` do, in SI units
+  and magnitudes, with the higher derivatives of the drain current. See
+  [book-style lookups](docs/book_lookups.md).
+- [`examples/lookup_table_generator/ihp_sg13g2`](examples/lookup_table_generator/ihp_sg13g2) builds
+  the tables of all four MOS devices of SG13G2 and their RF variants at five process corners and
+  three temperatures.
+- [`examples/jespers_murmann_sg13g2`](examples/jespers_murmann_sg13g2) works every design example
+  of the book for SG13G2, choosing the best device for each application, and verifies it in
+  ngspice.
+
 ## Installation
 
 Python 3.9 or later. Lookup table generation additionally requires one of the
