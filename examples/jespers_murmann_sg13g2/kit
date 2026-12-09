@@ -1,0 +1,53 @@
+#!/bin/bash
+# Runs a command in this folder with what the examples need: ngspice with the IHP SG13G2 models
+# (PSP as OSDI), Python with numpy, scipy, matplotlib and this clone's mosplot and bookkit, and
+# the lookup tables:
+#
+#   ./kit python3 ch3/ex3_01.py          one example
+#   ./kit python3 -m pytest -q ../../tests/test_lookup_device.py
+#
+# The tools come from one of two places:
+#   native     built by setup_toolchain.sh (macOS or Linux), where
+#                GMID_EDA    holds ngspice in ngspice/ and the PDK in IHP-Open-PDK   (~/work/eda)
+#                GMID_VENV   is the Python environment                               (~/work/gmid_venv)
+#                GMID_LUTS   names the folders of lookup tables, ":"-separated       (~/work/gmid_luts)
+#   container  when there is no native build: the IIC-OSIC-TOOLS container of the Ubuntu-24.04
+#              distribution of WSL (the Windows desktop; from Windows or from that Ubuntu), with this
+#              clone mounted at /foss/mosplot. GMID_LUTS defaults to /foss/designs/gmid_luts.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+here=${here//\\//}
+eda=${GMID_EDA:-${HOME:-/nonexistent}/work/eda}
+
+if [ -x "$eda/ngspice/bin/ngspice" ]; then
+	root=$(cd "$here/../.." && pwd)
+	venv=${GMID_VENV:-$HOME/work/gmid_venv}
+	export PDK_ROOT=${PDK_ROOT:-$eda/IHP-Open-PDK} PDK=${PDK:-ihp-sg13g2}
+	export SPICE_USERINIT_DIR=$PDK_ROOT/$PDK/libs.tech/ngspice
+	export GMID_LUTS=${GMID_LUTS:-$HOME/work/gmid_luts}
+	export PLAYWRIGHT_BROWSERS_PATH=${PLAYWRIGHT_BROWSERS_PATH:-$eda/ms-playwright}
+	export PATH=$venv/bin:$eda/ngspice/bin:$eda/pandoc/bin:$PATH
+	export PYTHONPATH=$root/src:$here${PYTHONPATH:+:$PYTHONPATH}
+	export PYTHONDONTWRITEBYTECODE=1 MPLBACKEND=Agg
+	cd "$here"
+	exec "$@"
+fi
+
+if [ "${1:-}" != --in-wsl ]; then
+	case "$(uname -s)" in
+		Linux) exec bash "$here/kit" --in-wsl "$@" ;;
+		*)  # Windows: the same script again, inside WSL
+			drive=$(printf %s "$here" | sed -E 's|^/?([A-Za-z]):?/.*|\1|' | tr 'A-Z' 'a-z')
+			rest=$(printf %s "$here" | sed -E 's|^/?[A-Za-z]:?/||')
+			MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' exec wsl.exe -d Ubuntu-24.04 --exec bash "/mnt/$drive/$rest/kit" --in-wsl "$@" ;;
+	esac
+fi
+shift
+
+root=$(cd "$here/../.." && pwd)
+command=$(printf '%q ' "$@")
+zone=$(realpath --relative-to=/usr/share/zoneinfo /etc/localtime)
+here_in_kit=/foss/mosplot/examples/jespers_murmann_sg13g2
+export DOCKER_EXTRA_PARAMS="-e TZ=$zone -e GMID_LUTS=${GMID_LUTS:-/foss/designs/gmid_luts} -e PYTHONPATH=/foss/mosplot/src:$here_in_kit -e PYTHONDONTWRITEBYTECODE=1 -e MPLBACKEND=Agg -v $root:/foss/mosplot:rw"
+exec ihp_sg13g2 run "cd $here_in_kit && $command"

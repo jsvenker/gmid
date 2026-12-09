@@ -13,11 +13,13 @@ temperatures 27, -40 and 125 C (27C, minus40C, 125C in the names); --pairs build
 combinations instead of all of them. A table that exists is skipped, and each is written under
 a temporary name first, so a stopped run continues where it stopped.
 
-Run it where ngspice and the PDK are, e.g. in the IIC-OSIC-TOOLS container, whose ngspice
-loads the PSP models (OSDI) through the PDK's .spiceinit:
+Run it where ngspice loads the PSP models (OSDI) through the PDK's .spiceinit: with the
+toolchain of examples/jespers_murmann_sg13g2 (setup_toolchain.sh), from that folder,
 
-    PYTHONPATH=/foss/designs/mosplot/src python3 ihp_sg13g2_ngspice.py --out /foss/designs/gmid_luts
+    ./kit python3 ../lookup_table_generator/ihp_sg13g2/ihp_sg13g2_ngspice.py --out ~/work/gmid_luts
     ... --families lv_rf hv_rf --pairs tt:27 ss:125 ff:-40
+
+or in the IIC-OSIC-TOOLS container, with PYTHONPATH naming this clone's src folder.
 
 The reference device is 40 um wide in 20 fingers of 2 um, the finger width of Jespers and
 Murmann's book (Appendix 3). These models depend on the layout. The threshold voltage depends
