@@ -94,31 +94,31 @@ class TestParametersToSaveContract:
 
     def test_ngspice_excluded_parameter_leaves_no_netlist_trace(self):
         sim = self._ngspice(["id", "vth", "vdsat", "gm", "gds"])
-        text = list_to_string(sim.setup_dc_simulation(NMOS_SWEEP))
+        text = list_to_string(sim.setup_dc_simulation(NMOS_SWEEP, "nch"))
         assert "vdssat" not in text
         assert "weff" not in text
 
     def test_ngspice_included_parameter_gets_save_and_let(self):
         sim = self._ngspice(["id", "vdssat"])
-        text = list_to_string(sim.setup_dc_simulation(NMOS_SWEEP))
+        text = list_to_string(sim.setup_dc_simulation(NMOS_SWEEP, "nch"))
         assert "save @m1[vdssat]" in text
         assert "let m_vdssat" in text
 
     def test_ngspice_id_only_still_defines_its_vector(self):
         sim = self._ngspice(["id"])
-        text = list_to_string(sim.setup_dc_simulation(NMOS_SWEEP))
+        text = list_to_string(sim.setup_dc_simulation(NMOS_SWEEP, "nch"))
         assert "let i_vds" in text
         assert "let m_vth" not in text
 
     def test_ngspice_pmos_sign_applied(self):
         sim = self._ngspice(["id", "vth"])
-        text = list_to_string(sim.setup_dc_simulation(PMOS_SWEEP))
+        text = list_to_string(sim.setup_dc_simulation(PMOS_SWEEP, "pch"))
         assert "let m_vth = -abs(@m1[vth])" in text
 
     def test_unsupported_parameter_warns_not_crashes(self):
         sim = self._ngspice(["id", "not_a_param"])
         with pytest.warns(UserWarning, match="not_a_param"):
-            text = list_to_string(sim.setup_dc_simulation(NMOS_SWEEP))
+            text = list_to_string(sim.setup_dc_simulation(NMOS_SWEEP, "nch"))
         assert "not_a_param" not in text
 
     def test_default_parameters_are_self_consistent(self):
@@ -131,13 +131,13 @@ class TestParametersToSaveContract:
         ):
             with warnings.catch_warnings():
                 warnings.simplefilter("error")
-                sim.setup_dc_simulation(NMOS_SWEEP)
+                sim.setup_dc_simulation(NMOS_SWEEP, "nch")
             assert set(sim.parameter_table) == set(sim.parameters_to_save)
 
     def test_spectre_falls_back_to_psp_names(self):
         # PSP models (IHP SG13) call them gmb and vdss; the BSIM name wins when both exist.
         sim = SpectreSimulator(simulator_path="true", parameters_to_save=["gm", "gmbs", "vdsat"])
-        sim.setup_dc_simulation(NMOS_SWEEP)
+        sim.setup_dc_simulation(NMOS_SWEEP, "nch")
         psp = [{"M1:gm": np.ones(6), "M1:gmb": np.arange(6.0), "M1:vdss": np.full(6, 0.1)}]
         results = sim.extract_parameters(psp, n_vgs=2, n_vds=3)
         assert np.array_equal(results["gmbs"], np.arange(6.0).reshape(2, 3))
@@ -146,14 +146,24 @@ class TestParametersToSaveContract:
         assert np.all(sim.extract_parameters(bsim, n_vgs=2, n_vds=3)["gmbs"] == 2.0)
 
     def test_ngspice_falls_back_to_psp_names(self):
-        sim = self._ngspice(["gm", "gmbs", "vdsat"])
-        text = list_to_string(sim.setup_dc_simulation(NMOS_SWEEP))
+        sim = self._ngspice(["gm", "gmbs", "vdsat", "cgg"])
+        text = list_to_string(sim.setup_dc_simulation(NMOS_SWEEP, "nch"))
         assert "let m_vdss = abs(@m1[vdss])" in text
-        cols = [("@m1[gm]", float), ("@m1[gmb]", float), ("v(m_vdss)", float)]
-        psp = np.array([(1.0, g, 0.1) for g in np.arange(6.0)], dtype=cols)
+        assert "let m_cgg = @m1[cgg] + @m1[cgsol] + @m1[cgdol]" in text
+        cols = [("@m1[gm]", float), ("@m1[gmb]", float), ("v(m_vdss)", float), ("@m1[cgg]", float), ("m_cgg", float)]
+        psp = np.array([(1.0, g, 0.1, 1e-15, 3e-15) for g in np.arange(6.0)], dtype=cols)
         results = sim.extract_parameters([psp], n_vgs=2, n_vds=3)
         assert np.array_equal(results["gmbs"], np.arange(6.0).reshape(2, 3))
         assert np.allclose(results["vdsat"], 0.1)
+        assert np.allclose(results["cgg"], 3e-15)  # PSP: intrinsic plus overlap
+        bsim = np.array([(1.0, 2e-15)] * 6, dtype=[("@m1[gm]", float), ("@m1[cgg]", float)])
+        assert np.allclose(sim.extract_parameters([bsim], n_vgs=2, n_vds=3)["cgg"], 2e-15)
+
+    def test_probe_name_follows_the_model(self):
+        # IHP SG13G2: each model is a subcircuit whose PSP device is named after it
+        sim = NgspiceSimulator(simulator_path="true", mos_spice_symbols=("XM1", "n.xm1.n{model}"), parameters_to_save=["gm"])
+        text = list_to_string(sim.setup_dc_simulation(NMOS_SWEEP, "sg13_lv_nmos"))
+        assert "save @n.xm1.nsg13_lv_nmos[gm]" in text
 
     def test_ngspice_raw_drops_vectors_the_model_lacks(self, tmp_path):
         # ngspice writes a parameter the model does not have as zeros marked dims=0
@@ -171,7 +181,7 @@ class TestParametersToSaveContract:
         # warn during setup and not KeyError during extraction.
         sim = HspiceSimulator(simulator_path="true", parameters_to_save=["id", "weff"])
         with pytest.warns(UserWarning, match="weff"):
-            sim.setup_dc_simulation(NMOS_SWEEP)
+            sim.setup_dc_simulation(NMOS_SWEEP, "nch")
         analysis = {"m_id": np.zeros((3, 2))}
         results = sim.extract_parameters(analysis, n_vgs=2, n_vds=3)
         assert "id" in results and "weff" not in results
@@ -203,10 +213,10 @@ class DummySimulator(BaseSimulator):
     def build_simulation_command(self, verbose):
         return ["true"]
 
-    def setup_op_simulation(self, sweep):
+    def setup_op_simulation(self, sweep, model):
         return []
 
-    def setup_dc_simulation(self, sweep):
+    def setup_dc_simulation(self, sweep, model):
         return []
 
     def parse_output(self):

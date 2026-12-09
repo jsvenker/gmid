@@ -66,7 +66,7 @@ Arguments:
 | `lib_mappings`       | `None`                                 | List of `(library file, section)` pairs, e.g. for process corners.                   |
 | `device_parameters`  | `{"w": 10e-6}`                         | Instance parameters written on the transistor line (`w`, `nf`, ...).                 |
 | `parameters_to_save` | see below                              | Operating-point parameters to save.                                                  |
-| `mos_spice_symbols`  | `("m1", "m1")`                         | Instance name, and the name used to probe it. Change when the model is a subcircuit. |
+| `mos_spice_symbols`  | `("m1", "m1")`                         | Instance name, and the name used to probe it. Change when the model is a subcircuit; `{model}` in the probe name stands for the model name (IHP SG13G2: `("XM1", "n.xm1.n{model}")`). |
 | `osdi_paths`         | `None`                                 | ngspice only. Compiled Verilog-A models (`.osdi`) to load.                           |
 | `hdl_paths`          | `None`                                 | HSPICE only. Verilog-A files to load.                                                |
 | `raw_spice`          | `None`                                 | Extra netlist lines, pasted verbatim.                                                |
@@ -85,6 +85,11 @@ Available parameters:
 By default everything except `css` is saved. If your model does not expose a
 parameter, pass the ones you want in `parameters_to_save` rather than editing
 the repo.
+
+PSP models (IHP SG13G2) report their intrinsic capacitances apart from the
+overlap (`cgsol`, `cgdol`) and junction (`cjd`) ones. With ngspice the table then
+holds the totals: `cgg` + `cgsol` + `cgdol`, `cgs` + `cgsol`, `cgd` + `cgdol`, and
+`cdd` + `cgdol` + `cjd`.
 
 ## 2. Define the sweeps
 
@@ -133,8 +138,8 @@ gen.build("./my_process_tt")  # writes ./my_process_tt.npz
 The keys of `model_sweeps` are the model names written into the netlist and the
 names used later to pick a device (`Mosfet(..., mos="NMOS_VTH")`).
 `op_simulation()` is a quick sanity check when setting up a new PDK.
-`n_process` runs several simulations in parallel; keep it at `1` for ngspice,
-which already uses multiple threads internally.
+`n_process` runs several simulations in parallel. ngspice runs each on one
+thread, so for ngspice set it to about the number of CPU cores.
 
 For process corners, build one table per corner, changing only `lib_mappings`
 and the file name:
@@ -160,6 +165,7 @@ print(lookup_table.keys())
 # dict_keys(['NMOS_VTH', 'PMOS_VTH', 'description', 'simulator', 'parameter_names', 'device_parameters'])
 ```
 
-The file is a plain Python dict. Next step: [design charts](plotting.md). A
-complete runnable script is in
-[`examples/lookup_table_generator`](../examples/lookup_table_generator).
+The file is a plain Python dict. Next step: [design charts](plotting.md). Complete
+runnable scripts are in
+[`examples/lookup_table_generator`](../examples/lookup_table_generator): FreePDK45,
+and IHP SG13G2 for all its corners and three temperatures.

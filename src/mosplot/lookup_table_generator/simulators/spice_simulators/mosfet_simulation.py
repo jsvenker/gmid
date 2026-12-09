@@ -27,7 +27,7 @@ def worker(job_queue, result_queue, simulator, netlist_gen):
 
         # Generate netlist and simulation setup.
         netlist = netlist_gen.generate_netlist(transistor_name, length, vbs_val)
-        sim_setup = sim.setup_dc_simulation(sweep)
+        sim_setup = sim.setup_dc_simulation(sweep, transistor_name)
         full_netlist = netlist + sim_setup
 
         # Run simulation.
@@ -92,9 +92,9 @@ class MosfetSimulation:
         # Make netlist.
         netlist = self.netlist_generator.generate_netlist(transistor_name, length, vbs_val)
         if sim_type == "dc":
-            sim_setup = self.simulator.setup_dc_simulation(sweep)
+            sim_setup = self.simulator.setup_dc_simulation(sweep, transistor_name)
         else:
-            sim_setup = self.simulator.setup_op_simulation(sweep)
+            sim_setup = self.simulator.setup_op_simulation(sweep, transistor_name)
 
         full_netlist = netlist + sim_setup
         return full_netlist

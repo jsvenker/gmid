@@ -45,12 +45,19 @@ class BaseSimulator(ABC):
         pass
 
     @abstractmethod
-    def setup_op_simulation(self, sweep) -> List:
+    def setup_op_simulation(self, sweep, model) -> List:
         return []
 
     @abstractmethod
-    def setup_dc_simulation(self, sweep) -> List:
+    def setup_dc_simulation(self, sweep, model) -> List:
         pass
+
+    def probe_name(self, model):
+        """The name the simulator probes the device by: ``mos_spice_symbols[1]``, with
+        ``{model}`` standing for the model name. PDKs that wrap each model in a subcircuit
+        of its own name the device inside after the model (IHP SG13G2:
+        ``("XM1", "n.xm1.n{model}")``)."""
+        return self.mos_spice_symbols[1].format(model=model)
 
     @abstractmethod
     def parse_output(self) -> Any:

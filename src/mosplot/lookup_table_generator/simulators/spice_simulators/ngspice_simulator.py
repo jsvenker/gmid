@@ -47,7 +47,7 @@ class NgspiceSimulator(BaseSimulator):
             return [self.simulator_path, "-b", self.input_file_path]
         return [self.simulator_path, "-b", "-o", self.log_file_path, self.input_file_path]
 
-    def setup_op_simulation(self, sweep):
+    def setup_op_simulation(self, sweep, model):
         osdi = None
         if self.osdi_paths:
             osdi = "\n".join([f"pre_osdi {p}" for p in self.osdi_paths])
@@ -62,9 +62,12 @@ class NgspiceSimulator(BaseSimulator):
             ".end",
         ]
 
-    def setup_dc_simulation(self, sweep):
-        symbol = self.mos_spice_symbols[1]
+    def setup_dc_simulation(self, sweep, model):
+        symbol = self.probe_name(model)
         v_sign = "-" if sweep.mos_type == "pmos" else ""
+        # PSP reports its intrinsic capacitances apart from the overlap (cgsol, cgdol) and
+        # junction (cjd) ones: where the model has those, cgg, cgs, cgd and cdd are the totals
+        # (m_*; cdd with the drain junction), elsewhere (BSIM) the model's own values.
         self.parameter_table = {
             "id":     ["save i(vds)",             "i(i_vds)"],
             "weff":   [f"save @{symbol}[weff]",   f"v(@{symbol}[weff])"],
@@ -74,11 +77,11 @@ class NgspiceSimulator(BaseSimulator):
             "gm":     [f"save @{symbol}[gm]",     f"@{symbol}[gm]"],
             "gmbs":   [f"save @{symbol}[gmbs] @{symbol}[gmb]", (f"@{symbol}[gmbs]", f"@{symbol}[gmb]")],  # BSIM: gmbs; PSP: gmb
             "gds":    [f"save @{symbol}[gds]",    f"@{symbol}[gds]"],
-            "cgg":    [f"save @{symbol}[cgg]",    f"@{symbol}[cgg]"],
-            "cgs":    [f"save @{symbol}[cgs]",    f"@{symbol}[cgs]"],
+            "cgg":    [f"save @{symbol}[cgg] @{symbol}[cgsol] @{symbol}[cgdol]", ("m_cgg", f"@{symbol}[cgg]")],
+            "cgs":    [f"save @{symbol}[cgs] @{symbol}[cgsol]", ("m_cgs", f"@{symbol}[cgs]")],
             "cbg":    [f"save @{symbol}[cbg]",    f"@{symbol}[cbg]"],
-            "cgd":    [f"save @{symbol}[cgd]",    f"@{symbol}[cgd]"],
-            "cdd":    [f"save @{symbol}[cdd]",    f"@{symbol}[cdd]"],
+            "cgd":    [f"save @{symbol}[cgd] @{symbol}[cgdol]", ("m_cgd", f"@{symbol}[cgd]")],
+            "cdd":    [f"save @{symbol}[cdd] @{symbol}[cgdol] @{symbol}[cjd]", ("m_cdd", f"@{symbol}[cdd]")],
         }
         self.parameter_table = self.select_parameters(self.parameter_table)
         vgs_start, vgs_stop, vgs_step = sweep.vgs
@@ -96,6 +99,10 @@ class NgspiceSimulator(BaseSimulator):
             "vth": f"let m_vth = {v_sign}abs(@{symbol}[vth])",
             "vdsat": f"let m_vdsat = {v_sign}abs(@{symbol}[vdsat])\nlet m_vdss = {v_sign}abs(@{symbol}[vdss])",
             "vdssat": f"let m_vdssat = {v_sign}abs(@{symbol}[vdssat])",
+            "cgg": f"let m_cgg = @{symbol}[cgg] + @{symbol}[cgsol] + @{symbol}[cgdol]",
+            "cgs": f"let m_cgs = @{symbol}[cgs] + @{symbol}[cgsol]",
+            "cgd": f"let m_cgd = @{symbol}[cgd] + @{symbol}[cgdol]",
+            "cdd": f"let m_cdd = @{symbol}[cdd] + @{symbol}[cgdol] + @{symbol}[cjd]",
         }
         let_lines = [line for p, line in derived_vectors.items() if p in self.parameter_table]
 
@@ -103,6 +110,9 @@ class NgspiceSimulator(BaseSimulator):
             f".options TEMP = {self.temperature}",
             f".options TNOM = {self.temperature}",
             ".control",
+            # One thread: OpenMP gains nothing on a single device, and ngspice's own spinit sets
+            # 8 spinning threads, which stall each other when n_process runs many side by side.
+            "set num_threads=1",
             osdi,
             "\n".join([val[0] for val in self.parameter_table.values()]),
             analysis_string,

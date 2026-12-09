@@ -47,7 +47,7 @@ class HspiceSimulator(BaseSimulator):
             return [self.simulator_path, self.input_file_path]
         return [self.simulator_path, "-i", self.input_file_path, "-o", self.tmp_dir]
 
-    def setup_op_simulation(self, sweep):
+    def setup_op_simulation(self, sweep, model):
         hdl = None
         if self.hdl_paths:
             hdl = "\n".join([f".hdl {p}" for p in self.hdl_paths])
@@ -59,8 +59,8 @@ class HspiceSimulator(BaseSimulator):
             ".end",
         ]
 
-    def setup_dc_simulation(self, sweep):
-        symbol = self.mos_spice_symbols[1]
+    def setup_dc_simulation(self, sweep, model):
+        symbol = self.probe_name(model)
         v_sign = "-" if sweep.mos_type == "pmos" else ""
         self.parameter_table = {
             "id": [

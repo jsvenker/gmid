@@ -44,16 +44,16 @@ class SpectreSimulator(BaseSimulator):
             return [self.simulator_path, "-format", "nutbin", "-raw", self.output_file_path, self.input_file_path]
         return [self.simulator_path, "-format", "nutbin", "-raw", self.output_file_path, "=log", self.log_file_path, self.input_file_path]
 
-    def setup_op_simulation(self, sweep):
-        symbol = self.mos_spice_symbols[1]
+    def setup_op_simulation(self, sweep, model):
+        symbol = self.probe_name(model)
         return [
             f"o_temp options temp={self.temperature} tnom={self.temperature}",
             f"save {symbol}:oppoint",
             "dcop dc oppoint=screen",
         ]
 
-    def setup_dc_simulation(self, sweep):
-        symbol = self.mos_spice_symbols[1]
+    def setup_dc_simulation(self, sweep, model):
+        symbol = self.probe_name(model)
         id_terminal = "p" if sweep.mos_type == "pmos" else "n"
         id_probe = f"VDS:{id_terminal}"
 
