@@ -87,6 +87,7 @@ class Report:
         self._differences = []
         self._chosen = []
         self._summary = None
+        self._uncounted = []
 
     def heading(self, text):
         self._lines += [f"#### {text}", ""]
@@ -128,19 +129,33 @@ class Report:
         self.table(["Device"] + columns + ["Verdict"], table, caption, digits, align="l" + "r" * len(columns) + "l")
         self._chosen += [name for name in chosen if name not in self._chosen]
 
-    def compare(self, rows, caption="", labels=("Lookup tables", "ngspice"), digits=4):
-        """A table of (quantity, expected, simulated) rows with their difference in percent;
-        the largest difference is kept as the example's agreement (see `summary`)."""
+    def compare(self, rows, caption="", labels=("Lookup tables", "ngspice"), digits=4, counted=True):
+        """A table of (quantity, expected, simulated) rows with their difference in percent; the
+        largest difference of the counted tables is the example's agreement (see `summary`), and
+        one above 10 % is reported when the section is saved. `counted=False` shows the rows with
+        their differences but leaves them out of the agreement: see `book_formula` and `circuits`."""
         table = []
         for quantity, expected, simulated in rows:
             if expected in (None, 0) or simulated is None or not (math.isfinite(expected) and math.isfinite(simulated)):
                 difference = "n/a"
             else:
                 percent = 100 * (simulated / expected - 1)
-                self._differences.append(abs(percent))
+                (self._differences if counted else self._uncounted).append((abs(percent), quantity))
                 difference = f"{percent:+.1f} %"
             table.append([quantity, expected, simulated, difference])
         self.table(["Quantity", labels[0], labels[1], "Difference"], table, caption, digits)
+
+    def book_formula(self, rows, caption="", labels=("Book's formula", "ngspice"), digits=4):
+        """The closed-form expressions the book prints, against ngspice: shown with their differences, not
+        counted in the example's agreement. The agreement is that of the lookups' own prediction
+        (`compare`), which carries what such a formula neglects (output conductances, drain and
+        gate-drain capacitances, ...); a formula's error is the formula's, and the section says why."""
+        self.compare(rows, caption, labels, digits, counted=False)
+
+    def circuits(self, rows, caption="", labels=("Ideal sources", "Transistors"), digits=4):
+        """Two ngspice circuits against each other (an idealization and the circuit with transistors
+        in its place): not a prediction, so not counted in the example's agreement."""
+        self.compare(rows, caption, labels, digits, counted=False)
 
     def summary(self, application, headline, devices=None):
         """What the summary table of the whole report shows for this example: the application in
@@ -175,9 +190,14 @@ class Report:
             file.write("\n".join(head + self._lines).rstrip() + "\n")
         with open(os.path.join(OUT, f"{self.key}.json"), "w", encoding="utf-8") as file:
             json.dump({"example": self.example, "title": self.title, "pages": self.pages, "summary": self._summary,
-                       "chosen": self._chosen, "max_difference_percent": max(self._differences, default=None),
+                       "chosen": self._chosen,
+                       "max_difference_percent": max((d for d, _ in self._differences), default=None),
+                       "uncounted_difference_percent": max((d for d, _ in self._uncounted), default=None),
                        "figures": self._figures, "values": self._values}, file, indent=1, ensure_ascii=False)
         print(f"wrote out/{self.key}.md, {len(self._figures)} figure(s), {len(self._values)} value(s)")
+        for percent, quantity in sorted(self._differences, reverse=True):
+            if percent > 10:
+                print(f"WARNING: {self.key}: {quantity!r} differs from ngspice by {percent:.1f} % (> 10 %)")
 
 
 def load(example):

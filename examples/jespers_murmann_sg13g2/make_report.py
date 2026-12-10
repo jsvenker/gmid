@@ -80,6 +80,7 @@ def main():
                 body.append(file.read())
             summary = info.get("summary") or {}
             agreement = info.get("max_difference_percent")
+            other = info.get("uncounted_difference_percent")
             devices = ", ".join(f"`{d}`" for d in summary.get("devices", [])) or "model study"
             for entry in summary.get("devices", []):
                 name = entry.split(",")[0].split(" (")[0].strip()  # "sg13_lv_nmos, L = 0.13 µm" is sg13_lv_nmos
@@ -88,7 +89,8 @@ def main():
             rows.append(
                 f"| {chapter}.{number} | {escape(info['title'])} | {escape(summary.get('application', ''))} | "
                 f"{escape(devices)} | {escape(summary.get('headline', ''))} | "
-                f"{'n/a' if agreement is None else f'{agreement:.1f} %'} |"
+                f"{'n/a' if agreement is None else f'{agreement:.1f} %'} | "
+                f"{'' if other is None else f'{other:.1f} %'} |"
             )
         if body:
             sections.append(f"## Chapter {chapter}: {CHAPTERS[chapter]}\n\n" + "\n".join(body))
@@ -96,8 +98,9 @@ def main():
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "report_intro.md"), encoding="utf-8") as file:
         intro = file.read()
     summary_table = (
-        "## Summary\n\n| Example | Title | Application | Device(s) | Result | Worst difference, lookup vs ngspice (Chapter 2: model vs book) |\n"
-        "| --- | --- | --- | --- | --- | ---: |\n" + "\n".join(rows) + "\n"
+        "## Summary\n\n| Example | Title | Application | Device(s) | Result | Worst difference, lookup vs ngspice "
+        "(Chapter 2: model vs book) | Largest not counted: the book's closed forms, ideal vs real circuit |\n"
+        "| --- | --- | --- | --- | --- | ---: | ---: |\n" + "\n".join(rows) + "\n"
     )
     usage = (
         "\n### Devices chosen\n\nThe examples a section chose each device in (a device shown for information, or "

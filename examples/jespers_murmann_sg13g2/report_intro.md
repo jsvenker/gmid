@@ -14,6 +14,17 @@ Each section follows the book's design flow: the requirement, the choice of devi
 length and inversion level (gm/ID) from the lookup tables, the de-normalization to currents
 and widths, and a check in ngspice with the PDK's models. "Lookup tables" in a comparison
 table is what the sizing predicts, "ngspice" what the simulator reports for the sized circuit.
+The prediction includes what the book's closed forms leave out (output conductances, drain and
+gate-drain capacitances, loading by the load devices) where it matters: an exact small-signal
+analysis built from the lookup values of the same devices.
+
+The summary table gives, for every example, the largest difference of that prediction from
+ngspice, and a second number, the largest difference that is not counted in the first. The
+uncounted ones are of two kinds, always shown in their own tables: a closed-form expression
+printed in the book against ngspice (its error is the formula's approximation, which the
+section explains), and two simulations against each other (an ideal circuit and the circuit with
+transistors in its place). A prediction from the lookups that differs by more than 10 % was
+re-worked until it did not.
 
 **Devices.** IHP SG13G2 has two MOS families, each with an n- and a p-channel device:
 
