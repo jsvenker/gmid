@@ -132,13 +132,18 @@ def main():
     rep.figure(fig, "gm_id", "gm/ID of the CSM, the slope of the semilog plot of Figure 2.1's total current.")
     # reading values of Figures 2.1 and 2.4: lines at the figures' own scale
     rep.compare([
-        ("ID at VGS = 0 (A), Figure 2.1 reads 1e-14", 1e-14, float(total[0])),
         ("VGS where drift = diffusion (V), Figure 2.1 shows about 0.6", 0.6, float(vgs[k_cross])),
         ("ID at VGS = 2 V (µA), Figure 2.10 shows about 290", 290.0, float(total[-1] * 1e6)),
         ("maximum of gm/ID (S/A), Figure 2.4 shows about 32.5", 32.5, m),
         ("gm/ID at VGS = 0 (S/A), Figure 2.4 shows 31", 31.0, float(gm_id[0])),
         ("gm/ID at VGS = 2 V (S/A), Figure 2.4 shows 1.4", 1.4, float(gm_id[-1])),
     ], labels=("Book (read from figure)", "This script"), caption="Figure 2.1 and 2.4 values, as read from the book's figures (the book prints no numbers for them).")
+    # the current at VGS = 0 sits on a logarithmic axis with gridlines a decade apart: a reading is good to a factor of
+    # about 1.5 at best, so this one is shown with its difference but is no measure of agreement
+    rep.compare([
+        ("ID at VGS = 0 (A), Figure 2.1 reads about 1e-14", 1e-14, float(total[0])),
+    ], labels=("Book (read from a log axis)", "This script"), counted=False,
+        caption="Read off a logarithmic axis, which resolves a current to a factor of about 1.5: not counted in the agreement.")
     rep.text(f"""
         gm/ID rises slowly to a maximum of {m:.2f} S/A at VGS = {vgs_peak:.2f} V, where the subthreshold
         slope factor is n = 1/(M·UT) = {n_ekv:.3f}, the 1.18 of Example 2.2; it falls to

@@ -71,7 +71,9 @@ def design(mos, L, refine):
     W = ID / float(mos.lookup("ID_W", **k))
     cgs, cgd, cdd = (W * float(mos.lookup(n, **k)) for n in ("CGS_W", "CGD_W", "CDD_W"))
     fp1, fp2 = poles(gm, cgs, cgd, cdd - cgd)
-    out.update(W=W, cgs=cgs, cgd=cgd, cdd=cdd, cdb=cdd - cgd, fp1=fp1, fp2=fp2, vdsat=float(mos.lookup("VDSAT", **k)), fT=float(mos.lookup("GM_CGG", **k)) / (2 * np.pi))
+    # the lookups' own prediction: the load the gain gm (RL || ro) contains is also the resistance the poles see
+    fp1r, fp2r = poles(gm, cgs, cgd, cdd - cgd, 1 / (1 / RL + gm / gm_gds), AV0)
+    out.update(W=W, cgs=cgs, cgd=cgd, cdd=cdd, cdb=cdd - cgd, fp1=fp1, fp2=fp2, fp1r=fp1r, fp2r=fp2r, vdsat=float(mos.lookup("VDSAT", **k)), fT=float(mos.lookup("GM_CGG", **k)) / (2 * np.pi))
     return out
 
 
@@ -175,9 +177,9 @@ def main():
             reasons.append("M1 not saturated")
         d["ok"] = not reasons
         rows[n] = {"L (µm)": d["L"] * 1e6, "gm (mS)": d["gm"] * 1e3, "ID (µA)": d["ID"] * 1e6, "W (µm)": d["W"] * 1e6, "VS (V)": vs, "tail headroom (V)": tail,
-                   "VDS (V)": d["vds"], "fp1 (MHz)": d["fp1"] / 1e6, "fp2 (GHz)": d["fp2"] / 1e9, "verdict": "; ".join(reasons)}
+                   "VDS (V)": d["vds"], "fp1 (MHz)": d["fp1r"] / 1e6, "fp2 (GHz)": d["fp2r"] / 1e9, "verdict": "; ".join(reasons)}
     feasible = [n for n in CANDIDATES if refined[n].get("ok") and tech.DEVICES[n][0] == "lv"]  # 1.2 V supply: LV devices only
-    chosen_name = max(feasible, key=lambda n: refined[n]["fp1"])
+    chosen_name = max(feasible, key=lambda n: refined[n]["fp1r"])
     rows[chosen_name]["verdict"] = "fits VSC = 0.7 V; the widest bandwidth at the required gain"
     for n in rows:  # the book's supply is 1.2 V: an HV device is information only
         if tech.DEVICES[n][0] == "hv":
@@ -192,9 +194,9 @@ def main():
     vs_p, tail_p = bias_voltages(mos_all["sg13_lv_pmos"], pl)
     rep.text(f"""
         With VSC = {VSC} V as a specification, the n-channel pair puts the tail node at {bias_voltages(mos, d)[0] * 1e3:.0f} mV, which leaves the tail source {bias_voltages(mos, d)[1] * 1e3:.0f} mV; the p-channel
-        pair would put it at {vs_p:.2f} V, {tail_p * 1e3:.0f} mV below the supply (it would need {pl['ID'] * 1e6:.0f} µA per side and have fp1 = {eng(pl['fp1'], 'Hz', 3)}). The HV
+        pair would put it at {vs_p:.2f} V, {tail_p * 1e3:.0f} mV below the supply (it would need {pl['ID'] * 1e6:.0f} µA per side and have fp1 = {eng(pl['fp1r'], 'Hz', 3)}). The HV
         devices do not fit either: the n-channel one needs VGS1 = {refined['sg13_hv_nmos']['vgs']:.2f} V at this gm/ID, so the source would be at {VSC - refined['sg13_hv_nmos']['vgs']:.2f} V and the supply of {VDD} V
-        is below their specification. The bandwidth of the amplifier ({eng(d['fp1'], 'Hz', 3)} and {eng(d['fp2'], 'Hz', 3)}) is {100 * d['fp1'] / d['fT']:.1f} % of fT = {eng(d['fT'], 'Hz', 3)}, so
+        is below their specification. The bandwidth of the amplifier ({eng(d['fp1r'], 'Hz', 3)} and {eng(d['fp2r'], 'Hz', 3)}) is {100 * d['fp1r'] / d['fT']:.1f} % of fT = {eng(d['fT'], 'Hz', 3)}, so
         RF variants are not candidates. The figure of merit is the bandwidth at the required gain; the n-channel pair is the only one that fits. Bias: gates at {VSC} V (through RS, no DC current), tail node at
         {bias_voltages(mos, d)[0]:.3f} V, drains at VDD - ID RL = {VDD - d['ID'] * RL:.3f} V (VDS = {d['vds']:.3f} V, {1e3 * (d['vds'] - d['vdsat']):.0f} mV above VDsat), so each output can swing
         {1e3 * (VDD - d['ID'] * RL - (bias_voltages(mos, d)[0] + d['vdsat'])):.0f} mV down before M1 leaves saturation and the output common level falls with the drain current.
@@ -212,8 +214,10 @@ def main():
         ["Cgs (fF)", db["cgs"] * 1e15, d["cgs"] * 1e15],
         ["Cgd (fF)", db["cgd"] * 1e15, d["cgd"] * 1e15],
         ["Cdb = Cdd - Cgd (fF)", db["cdb"] * 1e15, d["cdb"] * 1e15],
-        ["fp1 (MHz), equations (3.20), (3.21)", db["fp1"] / 1e6, d["fp1"] / 1e6],
-        ["fp2 (GHz)", db["fp2"] / 1e9, d["fp2"] / 1e9],
+        ["fp1 (MHz), the book's (3.20)", db["fp1"] / 1e6, d["fp1"] / 1e6],
+        ["fp2 (GHz), the book's (3.21)", db["fp2"] / 1e9, d["fp2"] / 1e9],
+        ["fp1 (MHz), (3.20) with RL || ro for RL", db["fp1r"] / 1e6, d["fp1r"] / 1e6],
+        ["fp2 (GHz), (3.21) with RL || ro for RL", db["fp2r"] / 1e9, d["fp2r"] / 1e9],
     ]
     rep.table(["Quantity", "Book's flow: VDS = VDD/2, VSB = 0", "With the true bias"], rows_design,
               caption=f"{mos.name}, L = {eng(d['L'], 'm')}. The first column follows the book (all lookups at VDS = {VDD / 2:g} V, VSB = 0); "
@@ -245,15 +249,17 @@ def main():
             ("Cgs (fF)", dd["cgs"] * 1e15, s["m1a_cgs"] * 1e15),
             ("Cgd (fF)", dd["cgd"] * 1e15, s["m1a_cgd"] * 1e15),
             ("Cdb (fF)", dd["cdb"] * 1e15, cdb_sim * 1e15),
+            ("fp1 (MHz): (3.20) with RL || ro for RL, from the lookups", dd["fp1r"] / 1e6, pz1 / 1e6),
+            ("fp2 (GHz): (3.21) with RL || ro for RL, from the lookups", dd["fp2r"] / 1e9, pz2 / 1e9),
+            ("-3 dB frequency of the differential AC response (MHz)", dd["fp1r"] / 1e6, s["f3db"] / 1e6),
+        ], caption=("The book's flow" if tag == "book" else "Sizing with the true bias") + f": W = {eng(dd['W'], 'm')} in {mos.fingers(dd['W'])} fingers, L = {eng(dd['L'], 'm')}. "
+                    f"The poles of the pole-zero analysis are those of the half circuit (the differential mode, tail node held at its DC voltage).")
+        rep.book_formula([
             ("fp1 (MHz): (3.20) against pole-zero analysis", dd["fp1"] / 1e6, pz1 / 1e6),
             ("fp2 (GHz): (3.21) against pole-zero analysis", dd["fp2"] / 1e9, pz2 / 1e9),
             ("fp1 (MHz): (3.20) with the simulated gm and capacitances", poles(s["m1a_gm"], s["m1a_cgs"], s["m1a_cgd"], cdb_sim)[0] / 1e6, pz1 / 1e6),
             ("fp2 (GHz): (3.21) with the simulated gm and capacitances", poles(s["m1a_gm"], s["m1a_cgs"], s["m1a_cgd"], cdb_sim)[1] / 1e9, pz2 / 1e9),
-            ("fp1 (MHz): (3.20) with RL || ro for RL", poles(s["m1a_gm"], s["m1a_cgs"], s["m1a_cgd"], cdb_sim, rl_par(s), s["av0"])[0] / 1e6, pz1 / 1e6),
-            ("fp2 (GHz): (3.21) with RL || ro for RL", poles(s["m1a_gm"], s["m1a_cgs"], s["m1a_cgd"], cdb_sim, rl_par(s), s["av0"])[1] / 1e9, pz2 / 1e9),
-            ("-3 dB frequency of the differential AC response (MHz)", dd["fp1"] / 1e6, s["f3db"] / 1e6),
-        ], caption=("The book's flow" if tag == "book" else "Sizing with the true bias") + f": W = {eng(dd['W'], 'm')} in {mos.fingers(dd['W'])} fingers, L = {eng(dd['L'], 'm')}. "
-                    f"The poles of the pole-zero analysis are those of the half circuit (the differential mode, tail node held at its DC voltage).")
+        ], caption="The book's closed forms (3.20) and (3.21) for the same circuit: they take RL where the gain has RL || ro, so the second pole comes out low; not counted.")
     r = results["refined"]
     ac = r["s"].raw("ex3_13_refined_ac.raw")
     f = ac["frequency"].real
