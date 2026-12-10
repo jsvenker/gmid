@@ -52,6 +52,10 @@ working through *Systematic Design of Analog CMOS Circuits* (Jespers and Murmann
 - [`examples/lookup_table_generator/ihp_sg13g2`](examples/lookup_table_generator/ihp_sg13g2) builds
   the tables of all four MOS devices of SG13G2 and their RF variants at five process corners and
   three temperatures.
+- `mosplot.lookup.load_tables` reads the tables of the other devices of SG13G2, built by
+  `ihp_sg13g2_devices.py` in the same folder: the SiGe bipolar transistors (npn13G2, npn13G2l,
+  npn13G2v, pnpMPA) with their RF noise parameters, MOS capacitors, the varactor, ESD clamps and
+  the diodes, at all their corners and three temperatures. See [device tables](docs/device_tables.md).
 - [`examples/jespers_murmann_sg13g2`](examples/jespers_murmann_sg13g2) works every design example
   of the book for SG13G2, choosing the best device for each application, and verifies it in
   ngspice.
