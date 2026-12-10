@@ -201,7 +201,7 @@ Each by running ngspice again on its own, on the files as published.
   the PSP-based MOS capacitors, varactor and clamps 10 pA and 3.2e-30 A^2/Hz, the shot noise of 10 pA. This covered 63
   tables of 13 files, in 3 minutes (the sample depends on the order of the files; seed 1):
 
-      F=~/work/gmid_luts_devices; C=../lookup_table_generator/ihp_sg13g2/ihp_sg13g2_devices_check.py
+      F=/foss/designs/gmid_luts_devices; C=../lookup_table_generator/ihp_sg13g2/ihp_sg13g2_devices_check.py
       ./kit python3 $C $F/sg13g2_hbt_typ_27C.npz $F/sg13g2_hbt_wcs_125C.npz $F/sg13g2_hbt_bcs_minus40C.npz --points 60 --valid --worst 3
       ./kit python3 $C $F/sg13g2_moscap_tt_{27C,minus40C,125C}.npz $F/sg13g2_varactor_tt_27C.npz $F/sg13g2_varactor_ss_125C.npz \
           $F/sg13g2_esd_clamp_tt_27C.npz $F/sg13g2_esd_clamp_ff_minus40C.npz $F/sg13g2_diode_{tt_27C,ss_125C,ff_minus40C}.npz --points 60 --worst 3
