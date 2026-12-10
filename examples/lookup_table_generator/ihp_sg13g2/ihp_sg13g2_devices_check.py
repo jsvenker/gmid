@@ -6,7 +6,9 @@ and the frequency of a noise table - at one of their values), simulates each poi
 netlist and analyses, and compares every quantity of the table with the table's lookup there. A difference is
 relative to the larger of the two values, but never to less than the floor below which the quantity counts as zero
 (`floor_of`: 10 fA for a current, 10 pS for a conductance, a thousandth of the largest value for a linear quantity,
-so that a conductance that changes sign does not count as an error; a current of 1 uA is compared to 1 uA). `--valid`
+so that a conductance that changes sign does not count as an error; a current of 1 uA is compared to 1 uA; the PSP-based
+MOS capacitors, varactor and clamps, whose operating point is good to about 10 pA - one point gave -0.76 pA, +3.9 pA and
++19 pA with three solver option sets - have 10 pA and 3.2e-30 A^2/Hz, the shot noise of 10 pA). `--valid`
 draws only where the table's `valid` mask (the range its model card documents) is 1. Run it where ngspice is (see ihp_sg13g2_devices.py):
 
     ./kit python3 ../lookup_table_generator/ihp_sg13g2/ihp_sg13g2_devices_check.py ~/work/gmid_luts_devices/sg13g2_hbt_typ_27C.npz --points 40 --valid
@@ -30,9 +32,11 @@ NOT_COMPARED = {"valid"}  # a mask: its interpolation between 0 and 1 means noth
 
 
 FLOORS = {"A": 1e-14, "S": 1e-11, "A^2/Hz": 1e-31}  # 10 fA, 10 pS, the thermal noise of 10 pS: below these a result is at the solver's gmin floor
+PSP_FLOORS = {"A": 1e-11, "S": 1e-11, "A^2/Hz": 3.2e-30}
+PSP = {"moscap", "varactor", "esd_clamp"}
 
 
-def floor_of(table, name):
+def floor_of(table, name, floors=FLOORS):
     """Below this a quantity counts as zero: a current below 10 fA, a conductance below 10 pS or a noise density of that
     conductance (where the solver's gmin of 1e-18 S is as large as the device's own leakage), the smallest positive value
     of another logarithmic quantity, 1 per mille of the largest value of a linear one."""
@@ -42,9 +46,9 @@ def floor_of(table, name):
         return 0.0
     scale = table.scales.get(name, "lin")
     if scale == "slog":
-        return max(table.scale_floor.get(name, 1e-30), FLOORS.get(table.units.get(name, ""), 0.0))
+        return max(table.scale_floor.get(name, 1e-30), floors.get(table.units.get(name, ""), 0.0))
     if scale == "log":
-        return max(float(array[array > 0].min()) if (array > 0).any() else 0.0, FLOORS.get(table.units.get(name, ""), 0.0))
+        return max(float(array[array > 0].min()) if (array > 0).any() else 0.0, floors.get(table.units.get(name, ""), 0.0))
     return 1e-3 * float(array.max())
 
 
@@ -147,7 +151,7 @@ def main():
                 if arguments.tables and key not in arguments.tables:
                     continue
                 device = device_of(key, family)
-                floors = {name: floor_of(table, name) for name in table.quantities}
+                floors = {name: floor_of(table, name, PSP_FLOORS if family in PSP else FLOORS) for name in table.quantities}
                 differences, worst_point, decibels = {}, {}, {}
                 for point in sample(table, device, arguments.points, rng, arguments.valid):
                     simulated = simulate(device, point, lib, temperature, device.options or spec["options"], workdir)

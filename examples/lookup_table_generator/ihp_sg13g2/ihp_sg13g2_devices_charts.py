@@ -83,7 +83,7 @@ def hbt(folder, out):
         axes[0].semilogx(ic, parameters["nfmin"], label=f"NFmin {frequency / 1e9:g} GHz")
         axes[0].semilogx(ic, parameters["nf50"], ":", color=axes[0].lines[-1].get_color())
         axes[1].loglog(ic, parameters["zopt"].real, label=f"{frequency / 1e9:g} GHz")
-    axes[0].set(xlabel="IC (A)", ylabel="dB", title="npn13G2, Nx = 2, VCE 1 V: NFmin (solid), NF with 50 ohm (dotted)", ylim=(0, 8))
+    axes[0].set(xlabel="IC (A)", ylabel="dB", title="npn13G2, Nx = 2, VCE 1 V\nNFmin (solid), NF with 50 ohm (dotted)", ylim=(0, 8))
     axes[0].legend(fontsize=7)
     axes[1].set(xlabel="IC (A)", ylabel="ohm", title="Re(Zopt)")
     axes[1].legend(fontsize=7)
@@ -124,7 +124,7 @@ def moscap(folder, out):
             axes[0, column].plot(v, table.lookup("c_1M", w=10, l=10, v=v) / area * 1e15, color=color, label=f"{temperature} C, 1 MHz")
             axes[0, column].plot(v, table.lookup("c_10G", w=10, l=10, v=v) / area * 1e15, "--", color=color)
             axes[1, column].semilogy(v, np.abs(table.lookup("i_g", w=10, l=10, v=v)) / area * 1e12, color=color)
-        axes[0, column].set(title=f"{key}: C per area at 10 um x 10 um (dashed: 10 GHz)", ylabel="fF/um^2")
+        axes[0, column].set(title=f"{key}: C per area at 10 um x 10 um\n(10 GHz, dashed, lies on the 1 MHz curve)", ylabel="fF/um^2")
         axes[0, column].legend(fontsize=7)
         axes[1, column].set(xlabel="V(G) - V(well) (V)", ylabel="|gate current| (pA/um^2)")
         for axis in axes[:, column]:

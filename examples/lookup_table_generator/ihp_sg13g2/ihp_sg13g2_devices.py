@@ -159,6 +159,7 @@ class Device:
     options = None  # ngspice options of this device instead of its family's
     vector_axes: list = []  # [(axis, values, unit, scale)] the axes of the vectors, after the bias axes
     size_scaling = True  # the quantities scale with the geometry (area, perimeter, count): the table interpolates them linearly along it
+    current_names: tuple = ()  # the NAMEs of the DC currents: a value far from both its neighbours along a bias axis is a spurious solution
 
     def circuit(self, geometry):
         raise NotImplementedError
@@ -220,10 +221,35 @@ class Device:
         return result
 
 
+SPIKE_FLOOR = 1e-11  # A: a current below this is no spike, whatever its neighbours (the PSP devices' operating points are good to about 10 pA)
+
+
+def spikes(current):
+    """The isolated spikes of an array of currents shaped (geometry points, *bias axes), along each bias axis: a value
+    above SPIKE_FLOOR that is 10 times larger than both its neighbours, or of the opposite sign and at least 0.3 times
+    their size, where the two neighbours agree in sign. ngspice sometimes converges a point to a solution that is not the
+    device's (a gate current of 3 uA where its neighbours show 2 pA); a smooth device never makes such a point."""
+    found = np.zeros(current.shape, dtype=bool)
+    for axis in range(1, current.ndim):
+        moved = np.moveaxis(current, axis, -1)
+        lo, mid, hi = moved[..., :-2], moved[..., 1:-1], moved[..., 2:]
+        with np.errstate(invalid="ignore"):
+            near = np.maximum(np.abs(lo), np.abs(hi))
+            agree = (np.sign(lo) == np.sign(hi)) & (lo != 0)
+            large = (np.abs(mid) > 10.0 * near) & (np.abs(mid) > SPIKE_FLOOR)
+            flipped = (np.sign(mid) != np.sign(lo)) & (np.abs(mid) > np.maximum(SPIKE_FLOOR, 0.3 * near))
+            hit = agree & (large | flipped)
+        inner = np.zeros(moved.shape, dtype=bool)
+        inner[..., 1:-1] = hit
+        found |= np.moveaxis(inner, -1, axis)
+    return found
+
+
 def solve_device(device, lib, temperature, options, processes, workdir, report=print):
     """Runs the device's jobs, retries the points whose operating point failed (in chunks of RETRY_CHUNK, then one by
     one, then one by one with looser solver options: a point that fails inside a long loop may converge alone, and one
-    that fails at gmin 1e-18 may converge at 1e-16) and returns its Table; what still fails is NaN."""
+    that fails at gmin 1e-18 may converge at 1e-16), re-runs the points whose currents are spikes (`spikes`) with the
+    other option sets of REPAIR until they are none, discards what stays one, and returns its Table; what fails is NaN."""
     shape_bias = tuple(len(values) for _, values, _ in device.bias)
     n_bias = int(np.prod(shape_bias))
     n_geometry = int(np.prod([len(values) for _, values, *_ in device.geometry])) if device.geometry else 1
@@ -232,6 +258,12 @@ def solve_device(device, lib, temperature, options, processes, workdir, report=p
     grid = device.bias_grid()
     applied_names = [f"AX_{name.upper()}" for name in grid]
     wrong = [0]
+
+    def spiky():
+        mask = np.zeros((n_geometry,) + shape_bias, dtype=bool)
+        for name in device.current_names:
+            mask |= spikes(raw[name][:, :, 0].reshape((n_geometry,) + shape_bias))
+        return mask.reshape(n_geometry, n_bias)
 
     def execute(jobs_by_geometry):
         flat = [(g, job) for g, jobs in jobs_by_geometry.items() for job in jobs]
@@ -266,6 +298,31 @@ def solve_device(device, lib, temperature, options, processes, workdir, report=p
         execute(device.jobs(lib, temperature, options, only_indices=missing, chunk_size=size, override=override))
         if override:
             rescued = count - int((~seen).sum())
+    repaired = discarded = 0
+    if device.current_names:
+        found = spiky()
+        total = int(found.sum())
+        for override in REPAIR:
+            if not found.any():
+                break
+            if override == (device.options or options):
+                continue
+            todo = {g: np.where(found[g])[0] for g in range(n_geometry) if found[g].any()}
+            keep = {(g, i): {name: raw[name][g, i].copy() for name in device.names} for g, indices in todo.items() for i in indices}
+            execute(device.jobs(lib, temperature, options, only_indices=todo, chunk_size=1, override=override))
+            found &= spiky()
+            for (g, i), row in keep.items():
+                if found[g, i]:  # still a spike: what the point was stays, to be judged again by the next option set
+                    for name, values in row.items():
+                        raw[name][g, i] = values
+        discarded = int(found.sum())
+        repaired = total - discarded
+        for g, i in zip(*np.nonzero(found)):
+            for name in device.names:
+                raw[name][g, i] = np.nan
+            seen[g, i] = False
+        if total:
+            report(f"  {device.key}: {total} spurious solutions among the currents, {repaired} repaired with other solver options, {discarded} discarded")
     lost = int((~seen).sum())
     if lost:
         report(f"  {device.key}: {lost} of {seen.size} points have no result (NaN)" + (f", {wrong[0]} runs at the wrong bias" if wrong[0] else ""))
@@ -281,7 +338,10 @@ def solve_device(device, lib, temperature, options, processes, workdir, report=p
     }
     axis_scales = {name: scale for name, _, _, scale in list(device.geometry) + list(device.vector_axes) if scale != "lin"}
     scales = {**axis_scales, **scales}
-    attrs = {"subckt": device.subckt, "notes": device.notes, "points": int(seen.size), "points_without_result": lost, "points_rescued": rescued}
+    attrs = {
+        "subckt": device.subckt, "notes": device.notes, "points": int(seen.size), "points_without_result": lost, "points_rescued": rescued,
+        "spikes_repaired": repaired, "spikes_discarded": discarded,
+    }
     return Table(device.key, axes, quantities, units, scales, floors, descriptions, attrs, size_axes=[name for name, *_ in device.geometry] if device.size_scaling else [])
 
 
@@ -332,6 +392,7 @@ class Npn(Device):
     are the same transistor with the thermal node on a pin)."""
 
     names = HBT_NAMES
+    current_names = ("IC", "IB")
 
     def __init__(self, key, geometry, vbe_range, valid, notes):
         self.key = self.subckt = key
@@ -385,6 +446,7 @@ class Pnp(Device):
     key = subckt = "pnpMPA"
     geometry: list = []
     names = [n for n in HBT_NAMES if not n.startswith("Y3") and n not in ("PWR", "TJ")]
+    current_names = ("IC", "IB")
     notes = "vertical PNP, emitter area 2 um^2, perimeter 6 um; magnitudes: positive current and voltages in the forward direction"
 
     def __init__(self):
@@ -535,6 +597,7 @@ class BipolarNoise(Device):
         self.key = f"{base.key}_noise"
         self.subckt, self.geometry, self.probe, self.bias = base.subckt, base.geometry, base.probe, bias
         self.names = ["IB"] + [f"S{j}" for j in range(len(NOISE_RUNS))]
+        self.current_names = ("IB",)
         self.lengths = {f"S{j}": len(NOISE_FREQUENCIES) - (NOISE_REACTIVE_FIRST if inductance else 0) for j, (_, inductance) in enumerate(NOISE_RUNS)}
         self.vector_axes = [("f", list(NOISE_FREQUENCIES), "Hz", "log")]
         self.notes = (
@@ -694,6 +757,7 @@ class Passive(Device):
             + [f"Y_{r}_{c}_{t}_{part}".upper() for r, c in self.y_pairs for t in FREQUENCIES for part in ("re", "im")]
             + [f"SN_{p}_{t}".upper() for p in self.noise_pins for t in NOISE_INDEX]
         )
+        self.current_names = tuple(f"I_{p}".upper() for p in self.pins)
 
     def circuit(self, geometry):
         lines = [f"V{p} {p} 0 0" for p in self.pins]
@@ -768,7 +832,7 @@ class Passive(Device):
 
 
 def moscap_devices():
-    sizes = [1, 2, 4, 10, 20, 30]
+    sizes = [1, 1.5, 2, 3, 4, 6, 8, 10, 15, 20, 30]  # the channel's resistance and the threshold shift with the size make C, G and the noise non-additive: the grid is dense
     voltage = _range(-1.5, 1.5, 0.025)
     note = "PSP 103.6 with the gate between G and the well/substrate terminal; w and l 1..30 um; V = V(G) - V(%s)"
     result = []
@@ -862,6 +926,9 @@ def diode_devices():
 TIGHT = "gmin=1e-18 abstol=1e-18 reltol=1e-4"
 MEDIUM = "gmin=1e-15 abstol=1e-15 reltol=1e-3"
 DEFAULT = "reltol=1e-3"
+# the option sets that re-run a point whose current is a spike, in this order (the one a device ran with is skipped): each makes its
+# own isolated bad points, so a point bad in one is usually good in the next
+REPAIR = (TIGHT, MEDIUM, DEFAULT, RESCUE)
 
 FAMILIES = {
     "hbt": {

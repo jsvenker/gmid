@@ -13,7 +13,7 @@ quantities (currents, admittances, noise), so they have tables of their own, in 
 | `sg13g2_esd_clamp_<corner>_<T>.npz` | `nmoscl_2`, `nmoscl_4` | tt, ss, ff, sf, fs |
 | `sg13g2_diode_<corner>_<T>.npz` | `dantenna`, `dpantenna`, `schottky_nbl1`, `diodevdd_2kv`, `diodevdd_4kv`, `diodevss_2kv`, `diodevss_4kv`, `dpwdnw`, `ddnwpsub` | tt, ss, ff |
 
-`<T>` is `minus40C`, `27C` or `125C`: 51 files, about 430 MB. The 5-terminal HBTs (`npn13G2_5t`, `npn13G2l_5t`, `npn13G2v_5t`)
+`<T>` is `minus40C`, `27C` or `125C`: 51 files, about 460 MB. The 5-terminal HBTs (`npn13G2_5t`, `npn13G2l_5t`, `npn13G2v_5t`)
 are the same transistor with the thermal node on a pin; with that pin floating, as it is when only the electrical
 behaviour is wanted, ngspice's DC solution is identical to the 4-terminal one to the last printed digit (checked at
 four biases up to 25 mW, Nx = 2). `dpwdnw` and `ddnwpsub` are the two diodes of the `isolbox` (isolated p-well to deep n-well,
@@ -45,16 +45,20 @@ noise.noise_figure(30 + 20j, nx=2, vbe=vbe, vce=1.0, f=5e9)   # dB, any source i
   axes in a signed logarithmic scale (`table.scales`): an exponential I(V) on a 10 mV grid is interpolated within a
   fraction of a percent, where a linear interpolation is 2 % off. Along the axes that scale the device
   (`table.size_axes`: widths and lengths, emitter count and length, finger counts) a quantity is interpolated
-  linearly in its own value, because an area or a perimeter is linear in them: in the logarithm the middle of 5 to
-  10 um comes out 5.7 % low, which cost the MOS capacitors and the diodes several percent at their worst points (Checks). The noise
-  tables have no size axes: their sizes are discrete devices, and Sen falls with the size where Sin rises.
+  linearly in its own value, because an area, a perimeter or a count is linear in them (in the logarithm the middle of
+  5 to 10 um comes out 5.7 % low). That is exact for the currents, capacitances and noise of a junction diode and for
+  cells in parallel (the isolbox's current is the sum of its two diode tables to 0.1 % at sizes between the grid's), and
+  a guess for what follows other laws of the size: the channel's resistance sets Re(Y), `g_<f>`, `q_<f>` and the noise
+  of a MOS capacitor. A ratio such as `q_<f>` is not additive at all: between grid sizes compute Q from the
+  interpolated parts (`2 pi f c_<f> / g_<f>`). The noise tables have no size axes: their sizes are discrete devices, and
+  Sen falls with the size where Sin rises.
 * A value outside the grid raises `ValueError` (`extrapolate="clip"` holds it at the edge). A point whose simulation
   failed is NaN, and so is every lookup that interpolates to it. The generator reports such points; the files built
   have them only where the model has no operating point (npn13G2 and npn13G2l at VBE above 0.8 V and VCE of 2 V and
-  more, where the self-heating runs away: all outside `valid`, none in the typical 27 C and worst-case-speed 125 C files,
-  up to 1.1 % of a table's points in the best-case-speed 125 C one) and the quantities that are undefined by their
-  nature: fT and fmax where |h21| or Mason's U never crosses 1 between 1 MHz and 1 THz, the quality factor where the
-  conductance is not positive, and the noise parameters where the fit is not physical.
+  more, where the self-heating runs away: all outside `valid`; 0.4 to 1.1 % of a table's points in the three
+  best-case-speed files, 9 points in the typical 125 C file, none in the others) and the quantities that are undefined
+  by their nature: fT and fmax where |h21| or Mason's U never crosses 1 between 1 MHz and 1 THz, the quality factor
+  where the conductance is not positive, and the noise parameters where the fit is not physical.
 * Currents are those flowing into the terminal; the pnpMPA's are magnitudes, with VEB and VEC positive. Voltages are
   those of the terminals, the other terminals of a diode, capacitor or clamp at 0 V (the axes say which differences).
   Admittances `y_<row>_<column>_<f>` are the current into the row's terminal per volt at the column's, every other
@@ -76,10 +80,24 @@ converges alone) is retried in chunks of 20, then one by one, then one by one wi
 `reltol` 1e-3, more iterations: they rescued 11 of 16 and 24 of 28 points of the typical 125 C file); what still fails is
 NaN, and the generator reports it.
 
-ngspice's default `gmin` of 1e-12 S puts 1 pA at 1 V into every leakage, so the bipolar transistors and diodes run with
-`gmin = abstol = 1e-18` and `reltol = 1e-4`, the MOS capacitors with `gmin = abstol = 1e-15` and ngspice's `reltol`
+ngspice also converges some points, without failing, to a solution that is not the device's. In the first builds 4 to 18
+nodes of a MOS capacitor table (the p-type most) held a gate current of 2.5 nA or 190 nA where the neighbouring nodes on
+the bias axis showed 1.5 pA, and at -40 C a few HBT nodes (VBE 0.46 to 0.49 V) a collector current of 1.4 x 10^-10 to
+10^-9 A where a few 10^-12 A is right. Which points go wrong depends on the solver options and even on the digits of the geometry: one point
+gave -0.76 pA, +3.9 pA and +19 pA with three option sets, so the check below meets such points in its own simulations
+too. The generator looks in each table for currents of at least 10 pA that are 10 times larger than both neighbours on a
+bias axis, or of the opposite sign and at least 0.3 times as large, where the two neighbours agree in sign (`spikes`),
+re-runs those points one by one with the other option sets in turn (`REPAIR`: TIGHT, MEDIUM, DEFAULT, RESCUE) and
+discards (NaN) a point that is still one afterwards. It repaired 4 to 18 nodes in each of four of the six MOS capacitor
+tables and 1 or 2 in four HBT tables, and discarded one (an HBT point where it has no stable operating point); the
+tables as published have no current spike above 10 pA, and below it the PSP-based devices' currents are numerical
+noise (the MOS capacitors, the varactor and the clamps: about 10 pA is as well as their operating points are solved).
+
+ngspice's default `gmin` of 1e-12 S puts 1 pA per volt into every junction, so the bipolar transistors and diodes run
+with `gmin = abstol = 1e-18` and `reltol = 1e-4`, the MOS capacitors with `gmin = abstol = 1e-15` and ngspice's `reltol`
 (1e-3), and the varactor and clamps with ngspice's defaults: the PSP operating points stall below `gmin` 1e-15 at 125 C
-and at `reltol` 1e-4 at -40 C. A current below about 1 pA is therefore not resolved in the varactor and clamps tables.
+and at `reltol` 1e-4 at -40 C. A current below about 1 pA per volt across the device is therefore not resolved in the
+varactor and clamps tables (the 5 pA plateau of the varactor's gate leakage at 3.3 V is that floor).
 
 ## Bipolar transistors
 
@@ -125,10 +143,12 @@ at low frequency: for one emitter of the npn13G2 at 0.8 uA of base current the 1
 ## MOS capacitors
 
 `sg13_moscap_n` (gate to p-substrate, accumulation for negative V) and `sg13_moscap_p` (gate to n-well): PSP 103.6
-with drain, source and bulk tied, W and L 1..30 um (6 values each; the area and edge terms make the quantities bilinear
-in W and L, which the linear interpolation along these size axes reproduces), V(G) minus V(well) from -1.5 to +1.5 V in 25 mV steps.
-Quantities: the DC currents `i_g`, `i_sub` (gate leakage), the admittance `y_g_g_<f>_re/im`, `c_<f>`, `g_<f>`, `q_<f>`,
-and the short-circuit noise current density of the gate `sn_g_<f>`.
+with drain, source and bulk tied, W and L each 1, 1.5, 2, 3, 4, 6, 8, 10, 15, 20 and 30 um, V(G) minus V(well) from
+-1.5 to +1.5 V in 25 mV steps. The size grid is dense because only the DC currents and the capacitance are close to
+additive in area and perimeter: the threshold, and with it the position of the C-V transition, shifts with the size,
+and the channel's resistance, which grows with L / W, puts Re(Y), the quality factor and the noise at 1 GHz and above on
+other laws of L and W than the area. Quantities: the DC currents `i_g`, `i_sub` (gate leakage), the admittance
+`y_g_g_<f>_re/im`, `c_<f>`, `g_<f>`, `q_<f>`, and the short-circuit noise current density of the gate `sn_g_<f>`.
 
 ## Varactor
 
@@ -162,8 +182,9 @@ noise.
 * `schottky_nbl1`: Nx x Ny cells (1..10 each) of 1 um x 0.3 um; V(A) - V(C) from -5 to +1 V and V(C) - V(S) of 0, 1.2, 3.3
   V; the corners scale the saturation current (0.85, 1.28, 1.92) and the flicker coefficient (0.4, 1, 1.61).
 * `diodevdd_<2|4>kv` (PAD to VDD, plus the substrate diode VSS to VDD) and `diodevss_<2|4>kv` (VSS to PAD, plus the same
-  substrate diode): `vpd` = V(PAD) - V(VDD) or `vpad` = V(PAD) - V(VSS) with the supply `vdd` of 0 to 5 V as the second
-  axis.
+  substrate diode): `vpd` = V(PAD) - V(VDD) or `vpad` = V(PAD) - V(VSS) with the supply `vdd` of 0, 1.2, 1.8, 2.5, 3.3 and
+  5 V as the second axis. The substrate diode's femtoampere leakage changes sign between 0 and 1.2 V, so between those
+  supplies its current and the quantities that follow from it are only a rough interpolation.
 
 A diode quantity is the current into the anode terminal and the admittance and noise of it, as for the capacitors.
 Deep in breakdown the currents are the model's: limited only by the series resistance, which for the large devices is
@@ -171,43 +192,51 @@ amperes.
 
 ## Checks
 
-The numbers below were measured on the tables as built before three later changes: linear interpolation along the size
-axes (the reader and `size_axes` in the files), 20 mV grids over the diodes' breakdown walls with the isolbox sizes
-starting at 3 um, and the retries with looser solver options. The same checks have not been run on the final tables;
-`ihp_sg13g2_devices_check.py FILE... --points 60 [--valid]` does it in about 3 minutes for 12 files.
+Each by running ngspice again on its own, on the files as published.
 
-* `ihp_sg13g2_devices_check.py` draws random points between the grid points (60 per table, in the range the model card
-  documents for the bipolar transistors), simulates each with the generator's own netlist and compares every quantity
-  with the table's lookup. A difference counts relative to the larger of the two values and never below a floor: 10 fA
-  for a current, 10 pS for a conductance, a thousandth of the largest value for a quantity that changes sign. Over the 61
-  tables of 12 files (the HBTs at typical 27 C, worst-case-speed 125 C and best-case-speed -40 C, every other family at two
-  temperatures or corners), taking each table's median difference over its quantities: the bipolar transistors 0.002 to
-  0.21 %, their noise tables 0.07 to 1.1 %, the MOS capacitors 0.27 to 0.46 %, the varactor 0.004 to 0.006 %, the clamps
-  0.005 to 0.008 %, the diodes 0.0004 to 0.07 % (the two isolbox diodes up to 2.9 %). Taking each table's largest
-  difference of each quantity, and the median of those over the quantities: the bipolar tables 0.6 to 2.2 % (5.2 % for
-  npn13G2v at worst-case-speed 125 C, 13.6 % for the pnpMPA there, whose collector is the substrate and whose table extends to
-  VEC below VEB), their noise tables 2.3 to 8.8 % (52 and 94 % for npn13G2 and npn13G2l at best-case-speed -40 C, where the
-  lowest VBE of the documented window carries picoamperes), the MOS capacitors 4.9 to 8.7 %, the varactor 0.33 to 0.35 %, the
-  clamps 2.4 to 8.8 %, the diodes 1.4 to 12.5 % (84 % for dpwdnw and 99.7 % for ddnwpsub at 125 C, whose breakdown wall fell
-  between two 0.5 V grid points). The single largest difference of a quantity is at a point where something changes sign or
-  crosses a decade-wide wall: the base current of a bipolar transistor near VCE = 1.5 V, where avalanche multiplication
-  reverses it; a leakage current within 20 mV of zero volts across a junction or a capacitor's gate current where it
-  changes sign; the conductance of a diode in breakdown. There a relative difference is meaningless and an absolute one is
-  a few femtoamperes. For the noise tables the useful measure is the noise figure, interpolated from the table against the
-  simulation: NFmin differs by 0.0004 to 0.016 dB at the median and by 0.05 to 0.9 dB at worst, the noise figure with a
-  50 ohm source by 0.003 to 0.08 dB at the median and 0.06 to 0.7 dB at worst.
-* The size axes, on the same tables and points: the median over the quantities of their largest difference fell for the
-  MOS capacitors from 7.5 and 5.8 % to 2.5 % at 27 C (8.7 and 4.9 % to 4.6 and 1.5 % at -40 C), at 27 C for the dantenna
-  from 10.9 to 7.0 %, the ddnwpsub from 5.2 to 0.5 %, the dpantenna from 7.4 to 2.1 % and the dpwdnw from 8.5 to 1.9 %,
-  for the npn13G2v from 1.6 to 1.1 % at 27 C and from 1.7 to 0.6 % at -40 C; the median of the medians of the ddnwpsub at
-  125 C fell from 2.9 to 0.011 %.
+* `ihp_sg13g2_devices_check.py` draws random points between the grid points (60 per table; the bipolar transistors
+  only inside the range their model card documents), simulates each with the generator's own netlist and compares every
+  quantity with the table's lookup. A difference counts relative to the larger of the two values and never below a floor:
+  10 fA for a current, 10 pS for a conductance, a thousandth of the largest value for a quantity that changes sign; for
+  the PSP-based MOS capacitors, varactor and clamps 10 pA and 3.2e-30 A^2/Hz, the shot noise of 10 pA. This covered 63
+  tables of 13 files, in 3 minutes (the sample depends on the order of the files; seed 1):
+
+      F=~/work/gmid_luts_devices; C=../lookup_table_generator/ihp_sg13g2/ihp_sg13g2_devices_check.py
+      ./kit python3 $C $F/sg13g2_hbt_typ_27C.npz $F/sg13g2_hbt_wcs_125C.npz $F/sg13g2_hbt_bcs_minus40C.npz --points 60 --valid --worst 3
+      ./kit python3 $C $F/sg13g2_moscap_tt_{27C,minus40C,125C}.npz $F/sg13g2_varactor_tt_27C.npz $F/sg13g2_varactor_ss_125C.npz \
+          $F/sg13g2_esd_clamp_tt_27C.npz $F/sg13g2_esd_clamp_ff_minus40C.npz $F/sg13g2_diode_{tt_27C,ss_125C,ff_minus40C}.npz --points 60 --worst 3
+
+  Taking each table's median difference over its quantities: the bipolar transistors 0.002 to 0.10 %, their noise
+  tables 0.07 to 1.1 %, the MOS capacitors 0.016 to 0.036 %, the varactor 0.003 to 0.005 %, the clamps 0.006 to 0.008 %,
+  the diodes 0.0004 to 0.29 % (the Schottky diode 0.04 to 0.29 %). Taking each table's largest difference of each
+  quantity, and the median of those over the quantities: the bipolar tables 0.6 to 2.2 % (5.2 % for npn13G2v at
+  worst-case-speed 125 C, 13.6 % for the pnpMPA there, whose collector is the substrate and whose table extends to VEC
+  below VEB), their noise tables 2.3 to 8.8 % (52 and 94 % for npn13G2 and npn13G2l at best-case-speed -40 C, in the
+  base current, which avalanche multiplication reverses at VCE of 1.4 to 1.8 V, and in the correlation terms `cr`, `ci` and the
+  `ropt`, `xopt` made of them, which change sign; the noise figure in dB is the measure to use), the MOS capacitors
+  1.1 to 2.5 %, the varactor 0.24 to 0.25 %, the clamps 2.3 to 9.9 %, the diodes 0.14 to 9.0 %. The single largest
+  difference of a quantity is at a point where something changes sign or has a kink: the base current of a bipolar
+  transistor at VCE of 1.4 to 1.8 V; a leakage current within a few tens of millivolts of zero volts across a junction or a
+  clamp (the clamps' and diodes' grids are 50 mV there), up to 100 % and a few picoamperes to nanoamperes; the
+  substrate diode's current of the diodevdd and diodevss tables between supplies of 0 and 1.2 V; the varactor's
+  femtoampere currents, which sit at the solver's floor; the conductance, Q and noise of the dpwdnw within 20 mV of
+  the knee at -9.04 V at 125 C, where its breakdown starts abruptly (the conductance jumps by two decades in 4 mV: up
+  to 100 % there). The noise density of a MOS capacitor in depletion, 11 to 18 % at worst between grid sizes, is the
+  largest ordinary error of that family. For the noise tables the useful measure is the noise figure, interpolated from
+  the table against the simulation: NFmin differs by 0.0004 to 0.017 dB at the median and by 0.06 to 0.85 dB at worst,
+  the noise figure with a 50 ohm source by 0.003 to 0.08 dB at the median and 0.08 to 0.7 dB at worst.
+* The size axes. On the tables of the earlier builds, interpolating linearly along them instead of in the logarithm of the
+  quantity lowered the median over the quantities of their largest difference for the MOS capacitors from 5 to 9 % to
+  1.5 to 5 %, at 27 C for the dantenna from 10.9 to 7.0 %, the ddnwpsub from 5.2 to 0.5 %, the dpantenna from 7.4 to
+  2.1 % and the dpwdnw from 8.5 to 1.9 %; the denser size grid of the MOS capacitors (11 values instead of 6) took it to 1.1
+  to 2.5 % and the largest noise difference from 58 % to 14 %.
 * `ihp_sg13g2_devices_noise_check.py` predicts the noise figure of the three npn transistors at three biases, four
   frequencies from 1 to 40 GHz and five source impedances (50 ohm, 500 ohm, 20 + j30, 100 + j200, 5 + j60 ohm) from the
   four numbers of the typical 27 C table at grid points and compares it with ngspice's own noise analysis of a netlist
   with that source: the largest difference is 0.002 dB, the median 0.00001 dB.
-* The isolbox is its two diodes: ngspice's `isolbox` at five biases and the two tables agree to 0.1 % at the four where
-  the sizes are on the grid (at 7 x 14 um, between grid sizes, the 1 fA leakage differed by 6 to 11 %, before the size
-  axes). The varactor's two gates are identical to the last digit (three biases, all four mutual admittances).
+* The isolbox is its two diodes: ngspice's `isolbox` at eight biases and sizes (7 x 14 and 4 x 40 um are between the
+  grid's) and the two tables agree to 0.1 %. The varactor's two gates are identical to the last digit (three biases, all
+  four mutual admittances).
 
 The noise densities of the MOS capacitor and the varactor are ngspice's own: they equal 4 k T Re(Y) (Nyquist) where the loss is
 a series resistance (accumulation or strong inversion at 1 GHz, ratio 1.000), and exceed it by up to three decades in
