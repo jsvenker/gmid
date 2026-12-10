@@ -150,6 +150,28 @@ def main():
         confirm that the width and current of the flow land on the table's operating point.
     """)
 
+    # --- the K analysis against the exact small-signal model ----------------------------------------------------
+    refined = {length: ca.candidate_refined(name, length) for length in LENGTHS}
+    pm_r = ca.candidate_refined("sg13_lv_pmos", 0.13e-6)
+    rows_r = []
+    for length in LENGTHS:
+        r = refined[length]
+        rb = ca.size(mos, length, curves[length]["g"])
+        rows_r.append([length * 1e6, curves[length]["g"], rb["ID"] * 1e3, r["g"], r["figure"] * 1e3, 100 * (r["figure"] / rb["ID"] - 1),
+                       r["figure"] / refined[LENGTHS[0]]["figure"], curves[length]["kmin"] / k_ref])
+    rep.table(["L (µm)", "gm/ID at the K minimum (S/A)", "ID there, closed forms (mA)", "gm/ID of the least current, exact model (S/A)", "its ID (mA)", "difference of ID (%)",
+               "ID relative to L = 0.13 µm, exact model", "K min relative to L = 0.13 µm"], rows_r,
+              caption="The K analysis of this example (closed forms (5.23) to (5.25)) against the exact small-signal model of Example 5.8 for the same device: the model has the current falling "
+                      "toward weak inversion until the buffer's fan-out limit stops it, so its least-current inversion level lies above the K minimum, and the current is lower. The ranking of the lengths "
+                      "is the same.", digits=3)
+    rep.text(f"""
+        The K factor is the book's measure of the trade between fT and gm/ID, and it ranks the devices and the lengths as the exact model does: the current relative to the shortest channel is
+        {', '.join(f'{r[6]:.2f}' for r in rows_r)} with the model against {', '.join(f'{r[7]:.2f}' for r in rows_r)} for K. Its absolute currents differ ({rows_r[0][5]:+.0f} % at L = {LENGTHS[0] * 1e6:g} µm), because (5.23) neglects the
+        feed-forward and loading through Cgd and the output conductance (Example 5.8 sizes with the exact model).
+        The K figure of merit also leaves out how the buffer's fan-out limit and the device's gamma enter the real current: with the exact model the LV p-channel device at L = {pm_r['L'] * 1e6:g} µm needs
+        {eng(pm_r['figure'], 'A')} against {eng(refined[LENGTHS[0]]['figure'], 'A')} for the n-channel one, the opposite order to the K ranking of the candidate table above; Example 5.8 uses the exact model for the choice.
+    """)
+
     rep.heading("Differences from the book")
     rep.bullets([
         f"Process and lengths: IHP SG13G2 LV n-channel at L = {', '.join(f'{x * 1e6:g}' for x in LENGTHS)} µm in place of 60, 100, 200 and 400 nm. The optima sit "

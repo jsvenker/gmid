@@ -1,9 +1,16 @@
-"""The balun LNA of Figure 5.19 for Examples 5.4 and 5.5: the book's sizing flow with lookups, and an ngspice testbench.
+"""The balun LNA of Figure 5.19 for Examples 5.4 and 5.5: the book's sizing flow with lookups, the exact small-signal
+analysis of the circuit built from the same lookups, and an ngspice testbench.
 
 Sizing (Section 5.4.1): M2 (common source) is sized by its inversion level, M1 (common gate) by the condition
 that its gain equals that of M2, the input match fixes ID1, and the noise factor is the sum of the book's four
 contributions with the erratum of p. 192 (F = 1 + F1 + F2 + F3 + F4). Everything is an array operation, so a
 sweep over gm/ID2 is one call.
+
+The book's closed forms (the four noise terms, the input-node cutoff fcin) neglect the output conductances of the
+transistors, the gate-drain capacitance of M2 seen through its gain and the capacitances of the drain nodes. The
+exact analysis (`ac_parameters`, `ac_solve`) is the nodal analysis of the small-signal circuit with the lookups'
+gm, gmb, gds, capacitances and noise currents at the sized bias points: noise figure and its contributions,
+input impedance, S11 and the transfer functions at any frequency. The design flow (`Design`) sets ID2/ID1 with it.
 
 ngspice (`Testbench`): the circuit of Figure 5.19 with its DC servo, the AC source with RS as a 50 ohm port,
 S11 and gain from an AC analysis, the noise figure from a noise analysis with the source resistor as the
@@ -26,10 +33,18 @@ VDD = 1.2
 RS = 50.0
 kB = 1.380649e-23
 UNIT = 40e-6  # width of the cell the lookup tables describe: 20 fingers of 2 um
+TEMPERATURE = 300.15  # K: the 27 C of the tables and of every run
+FLICKER_EXPONENT = 1.0  # PSP's flicker noise falls as 1/f^AF; the PDK's card leaves AF at its default of 1
+LF = 1e3  # Hz: low enough for every capacitance to be negligible, so the analysis there is the circuit of the book's formulas
 # Tolerances of the transient analyses. With reltol of 1e-5 or less the RF models' non-quasi-static states make ngspice's
 # timestep collapse within the first picoseconds ("Timestep too small"); at 1e-4 every device runs, and the harmonics of
 # the standard nMOS design are the same as at 1e-6 to 0.02 dB (checked in Example 5.5).
 TRAN_OPTIONS = ".options reltol=1e-4 abstol=1e-12 vntol=1e-9"
+# Some bias points and signal levels still make an RF model's transient stall at 1e-4: a run that does not finish in
+# TRAN_TIMEOUT seconds (a few seconds are usual) is repeated with the looser tolerances of TRAN_RETRY.
+TRAN_RETRY = (".options reltol=3e-4 abstol=1e-12 vntol=1e-9", ".options reltol=1e-3 abstol=1e-12 vntol=1e-9")
+TRAN_TIMEOUT = 30
+RETRIED = []  # names of the transient runs that were repeated with looser tolerances (for the caller to report)
 CYCLES, SETTLE, SAMPLES = 16, 8, 256  # periods analysed, periods of settling, and samples per period of the harmonic analyses
 
 
@@ -46,8 +61,8 @@ def cs_stage(mos, gm_id, L, vds):
     at = dict(GM_ID=g, VDS=v, L=L)
     return dict(
         gm_id=g, vds=v, vgs=mos.lookup_vgs(**at), jd=mos.lookup("ID_W", **at),
-        cgg_w=mos.lookup("CGG_W", **at), cgd_w=mos.lookup("CGD_W", **at), gds_id=mos.lookup("GDS_ID", **at),
-        gam=gamma(mos, **at), ft=mos.lookup("GM_CGG", **at) / (2 * np.pi), vdsat=mos.lookup("VDSAT", **at),
+        cgg_w=mos.lookup("CGG_W", **at), cgd_w=mos.lookup("CGD_W", **at), cdd_w=mos.lookup("CDD_W", **at), sfl_w=mos.lookup("SFL_W", **at),
+        gds_id=mos.lookup("GDS_ID", **at), gam=gamma(mos, **at), ft=mos.lookup("GM_CGG", **at) / (2 * np.pi), vdsat=mos.lookup("VDSAT", **at),
     )
 
 
@@ -72,7 +87,8 @@ def cg_stage(mos, vgs2, vds1, vr1, a2, L):
     at = dict(VGS=vgs1, VDS=vds1, VSB=vgs2, L=L)
     return dict(
         vgs=vgs1, vds=vds1, jd=mos.lookup("ID_W", **at), gm_w=mos.lookup("GM_W", **at), gmb_w=mos.lookup("GMB_W", **at),
-        gds_w=mos.lookup("GDS_W", **at), css_w=mos.lookup("CSS_W", **at), cgg_w=mos.lookup("CGG_W", **at), gam=gamma(mos, **at),
+        gds_w=mos.lookup("GDS_W", **at), css_w=mos.lookup("CSS_W", **at), cdd_w=mos.lookup("CDD_W", **at), sfl_w=mos.lookup("SFL_W", **at),
+        cgg_w=mos.lookup("CGG_W", **at), gam=gamma(mos, **at),
         ft=mos.lookup("GM_CGG", **at) / (2 * np.pi), gm_id=mos.lookup("GM_ID", **at), vdsat=mos.lookup("VDSAT", **at),
     )
 
@@ -89,10 +105,10 @@ def size(mos1, cs, L, vr1):
     id1 = (1 / RS) / (1 / cs["vgs"] + a2 / vr1)
     w1 = id1 / cg["jd"]
     return dict(
-        gm_id2=cs["gm_id"], vgs2=cs["vgs"], vds2=cs["vds"], vr2=vr2, jd2=cs["jd"], cgg_w2=cs["cgg_w"], cgd_w2=cs["cgd_w"],
+        gm_id2=cs["gm_id"], vgs2=cs["vgs"], vds2=cs["vds"], vr2=vr2, jd2=cs["jd"], cgg_w2=cs["cgg_w"], cgd_w2=cs["cgd_w"], cdd_w2=cs["cdd_w"], sfl_w2=cs["sfl_w"],
         gds_id2=cs["gds_id"], gam2=cs["gam"], ft2=cs["ft"], vdsat2=cs["vdsat"], a2=a2, av=2 * a2,
         vr1=vr1, vds1=vds1, vgs1=cg["vgs"], jd1=cg["jd"], gam1=cg["gam"], ft1=cg["ft"], gm_id1=cg["gm_id"],
-        vdsat1=cg["vdsat"], id1=id1, r1=vr1 / id1, rb=cs["vgs"] / id1, w1=w1, css1=w1 * cg["css_w"],
+        vdsat1=cg["vdsat"], id1=id1, r1=vr1 / id1, rb=cs["vgs"] / id1, w1=w1, css1=w1 * cg["css_w"], cdd1=w1 * cg["cdd_w"], sfl1=w1 * cg["sfl_w"],
         cgg1=w1 * cg["cgg_w"], gm1=w1 * cg["gm_w"], gmb1=w1 * cg["gmb_w"], gds1=w1 * cg["gds_w"], vb=cg["vgs"] + cs["vgs"],
     )
 
@@ -111,35 +127,101 @@ def noise_factor(op, ratio):
     return dict(f1=f1, f2=f2, f3=f3, f4=f4, F=total, NF=10 * np.log10(total), id2=id2, r2=r2)
 
 
-def lf_noise(gm1, gmb1, gds1, gam1, gm2, gds2, gam2, r1, r2, rb):
-    """The noise factor of Figure 5.19 at low frequency from its exact small-signal circuit, in place of the book's
-    four formulas, which leave out the output conductances of M1 and M2. Unknowns are the voltages of vin, d1 and d2 (the
-    gate and the bulk of M1 are at AC ground); every noise source is a current injected into the nodal equations and
-    its transfer to the differential output comes from the inverse of the nodal matrix. Returns F1 + F2 (the
-    transistors), F3 (R1, R2), F4 (RB), F, the gain from vin to vod, and `leak`: the share of M1's channel current
-    that reaches vod (the transfer of that current from d1 to vin, over that of a current into d1 alone; 0 would be a
-    perfect cancellation)."""
-    gms1 = gm1 + gmb1
-    y = np.array([[1 / RS + 1 / rb + gms1 + gds1, -gds1, 0.0],
-                  [-(gms1 + gds1), 1 / r1 + gds1, 0.0],
-                  [gm2, 0.0, 1 / r2 + gds2]])
-    if not np.all(np.isfinite(y)):
-        return dict(f12=np.nan, f3=np.nan, f4=np.nan, F=np.nan, av=np.nan, leak=np.nan)
-    z = np.linalg.inv(y)
-    t = z[1] - z[2]  # transfer of a current injected at node j to v(d1) - v(d2)
-    den = t[0] ** 2 / RS  # the source resistor, per 4 k T
-    f12 = (gam1 * gm1 * (t[0] - t[1]) ** 2 + gam2 * gm2 * t[2] ** 2) / den
-    f3 = (t[1] ** 2 / r1 + t[2] ** 2 / r2) / den
-    f4 = (t[0] ** 2 / rb) / den
-    return dict(f12=f12, f3=f3, f4=f4, F=1 + f12 + f3 + f4, av=abs(-y[1, 0] / y[1, 1] + y[2, 0] / y[2, 2]),
-                leak=abs(t[0] - t[1]) / abs(t[1]))
+# --- the exact small-signal analysis -------------------------------------------------------------------------------
+
+def ac_parameters(op, ratio, temperature=TEMPERATURE):
+    """The elements of the small-signal circuit of Figure 5.19 for ID2 = ratio * ID1 (arrays broadcast), every one from the
+    lookups at the sized bias points. M1 (gate and bulk at AC ground): gm, gmb, gds, the capacitances of its source and drain
+    nodes (Css, Cdd: gate, bulk, overlap and junction capacitances to ground included), its noise currents (thermal STH,
+    flicker SFL at 1 Hz). M2 (source and bulk at AC ground): gm, gds, Cgg, Cgd, Cdd and its noise currents. R1, R2, RB.
+    The tables hold Cgg, Cgs, Cgd, Cbg, Cdd and Css but not the transcapacitances of the drain and source charges: the
+    drain charge of M2 follows the gate voltage through the gate-drain capacitor (`c_dg2` = -Cgd2, the capacitance
+    matrix being symmetric for an overlap capacitor), and the drain-source ones of M1 (`c_ds1`, `c_sd1`) are zero."""
+    s = second_stage(op, ratio)
+    four_kt = 4 * kB * temperature
+    gm2 = s["id2"] * op["gm_id2"]
+    return dict(
+        gm1=op["gm1"], gmb1=op["gmb1"], gds1=op["gds1"], css1=op["css1"], cdd1=op["cdd1"],
+        sth1=four_kt * op["gam1"] * op["gm1"], sfl1=op["sfl1"],
+        gm2=gm2, gds2=s["id2"] * op["gds_id2"], cgg2=s["cgg2"], cgd2=s["cgd2"], cdd2=s["cdd2"],
+        sth2=four_kt * op["gam2"] * gm2, sfl2=s["w2"] * op["sfl_w2"],
+        r1=op["r1"], r2=s["r2"], rb=op["rb"], c_dg2=-s["cgd2"], c_ds1=0.0 * op["gm1"], c_sd1=0.0 * op["gm1"],
+    )
 
 
-def ratio_for_nf(op, nf_db):
-    """ID2/ID1 at which the noise figure is nf_db. F = A + B/ratio exactly (F1 and F4 do not depend on ID2, F2 and
-    the R2 part of F3 are inversely proportional to it), so the ratio is B / (F - A); NaN where nf_db <= 10 log A,
-    the floor that no current reaches."""
-    f_one, f_two = noise_factor(op, 1.0)["F"], noise_factor(op, 2.0)["F"]
+def ac_solve(p, f, temperature=TEMPERATURE, flicker=True):
+    """Nodal analysis of the small-signal circuit of Figure 5.19 at the frequencies f. The unknowns are the voltages of vin
+    (source of M1, gate of M2, RB and the 50 ohm source), d1 and d2; the gate and bulk of M1 and the source and bulk of M2
+    are at AC ground. `p` holds the elements (`ac_parameters`, arrays broadcast); the results have a trailing axis over f.
+    Every noise source is a current injected into the nodes and its transfer to the differential output vod = v(d1) -
+    v(d2) comes from the inverse of the nodal matrix: F = 1 + F1 (M1) + F2 (M2) + F3 (R1, R2) + F4 (RB). Also returned:
+    the transfers vin/vs, vod/vs, d1/vin, d2/vin and vod/vin, the impedance seen by the source resistor (`zin`, from which
+    S11 and the capacitance `cin` that the source sees follow) and `leak`, the transfer of M1's channel current to vod
+    relative to that of a current into d1 alone (0 for a perfect cancellation). Where an element is not finite the
+    results are NaN."""
+    f = np.atleast_1d(np.asarray(f, dtype=float))
+    jw = 2j * np.pi * f
+    q = {key: np.asarray(value, dtype=float)[..., None] for key, value in p.items()}
+    gms1 = q["gm1"] + q["gmb1"] + q["gds1"]
+    entries = np.broadcast_arrays(
+        1 / RS + 1 / q["rb"] + gms1 + jw * (q["css1"] + q["cgg2"]), -q["gds1"] + jw * q["c_sd1"], -jw * q["cgd2"],
+        -gms1 + jw * q["c_ds1"], 1 / q["r1"] + q["gds1"] + jw * q["cdd1"], 0j,
+        q["gm2"] + jw * q["c_dg2"], 0j, 1 / q["r2"] + q["gds2"] + jw * q["cdd2"],
+    )
+    y = np.stack(entries, axis=-1).reshape(entries[0].shape + (3, 3))
+    good = np.all(np.isfinite(y), axis=(-2, -1))
+    placeholder = np.array([[1.0, 0.0, 0.0], [0.3, 1.0, 0.0], [0.1, 0.0, 1.0]])   # any matrix that is not symmetric, so no division below is by zero
+    z = np.linalg.inv(np.where(good[..., None, None], y, placeholder))
+    four_kt = 4 * kB * temperature
+    t_in = z[..., 1, 0] - z[..., 2, 0]            # vod per current injected into vin: the source, RB
+    t_r1 = z[..., 1, 1] - z[..., 2, 1]            # ... into d1: R1
+    t_r2 = z[..., 1, 2] - z[..., 2, 2]            # ... into d2: R2 and the channel of M2
+    t_m1 = t_in - t_r1                            # M1's channel current leaves d1 and enters vin
+    s_m1 = q["sth1"] + (q["sfl1"] / f ** FLICKER_EXPONENT if flicker else 0.0)
+    s_m2 = q["sth2"] + (q["sfl2"] / f ** FLICKER_EXPONENT if flicker else 0.0)
+    den = np.abs(t_in) ** 2 * four_kt / RS        # the source resistor's own noise at the output
+    f1 = np.abs(t_m1) ** 2 * s_m1 / den
+    f2 = np.abs(t_r2) ** 2 * s_m2 / den
+    f3 = (np.abs(t_r1) ** 2 / q["r1"] + np.abs(t_r2) ** 2 / q["r2"]) * four_kt / den
+    f4 = RS / q["rb"] + 0.0 * f1
+    total = 1 + f1 + f2 + f3 + f4
+    z00 = z[..., 0, 0]                            # impedance at vin with the source resistor connected
+    y_c = 1 / z00 - 1 / RS                        # what the circuit alone presents to the source
+    zin = 1 / y_c
+    out = dict(f=f + 0.0 * f1, F=total, NF=10 * np.log10(total), f1=f1, f2=f2, f12=f1 + f2, f3=f3, f4=f4, vin_vs=z00 / RS, vod_vs=t_in / RS,
+               a1=z[..., 1, 0] / z00, a2=z[..., 2, 0] / z00, av=t_in / z00, zin=zin, s11=(zin - RS) / (zin + RS), cin=y_c.imag / (2 * np.pi * f),
+               leak=np.abs(t_m1) / np.abs(t_r1))
+    return {key: np.where(good, value, np.nan) for key, value in out.items()}
+
+
+def cutoff_frequency(f, response, drop_db=3.0):
+    """The frequency at which |response| first falls drop_db below its value at the lowest frequency, linear in log f
+    between the points (the last axis of `response` is frequency, the others are design points); NaN if it does not."""
+    f = np.asarray(f, dtype=float)
+    mag = np.abs(response)
+    mag = mag / mag[..., :1]
+    level = 10 ** (-drop_db / 20)
+    below = mag < level
+    first = np.argmax(below, axis=-1)
+    found = below.any(axis=-1) & (first > 0)
+    i = np.clip(first, 1, len(f) - 1)
+    lo = np.take_along_axis(mag, (i - 1)[..., None], -1)[..., 0]
+    hi = np.take_along_axis(mag, i[..., None], -1)[..., 0]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        t = (lo - level) / (lo - hi)
+    log_f = np.log(f[i - 1]) + t * (np.log(f[i]) - np.log(f[i - 1]))
+    return np.where(found, np.exp(log_f), np.nan)
+
+
+def ratio_for_nf(op, nf_db, exact=True):
+    """ID2/ID1 at which the noise figure is nf_db, from the exact analysis at low frequency (`exact`) or the book's four
+    formulas. F = A + B/ratio in both (F1, F4 and the part of the noise that M1 and RB contribute do not depend on ID2;
+    F2 and the R2 part of F3 are inversely proportional to it), so the ratio is B / (F - A); NaN where nf_db <= 10 log A,
+    the floor that no current reaches. Returns the ratio and that floor in dB."""
+    if exact:
+        f_one, f_two = (ac_solve(ac_parameters(op, r), [LF], flicker=False)["F"][..., 0] for r in (1.0, 2.0))
+    else:
+        f_one, f_two = noise_factor(op, 1.0)["F"], noise_factor(op, 2.0)["F"]
     b = 2 * (f_one - f_two)
     a = f_one - b
     f_wanted = 10 ** (np.asarray(nf_db, dtype=float) / 10)
@@ -147,11 +229,30 @@ def ratio_for_nf(op, nf_db):
         return np.where(f_wanted > a, b / (f_wanted - a), np.nan), 10 * np.log10(a)
 
 
+def ratio_for_nf_at(op, nf_db, f, ratios=None):
+    """ID2/ID1 at which the exact noise figure at the frequency f first falls to nf_db (arrays over the design points of
+    `op`). With frequency the noise figure has a minimum in ID2/ID1, because W2 and its capacitance grow with ID2: the
+    smaller of the two ratios is returned, the lower current. NaN where no ratio gets there."""
+    ratios = np.geomspace(1.0, 60.0, 481) if ratios is None else np.asarray(ratios, dtype=float)
+    columns = {key: np.asarray(value, dtype=float)[..., None] for key, value in op.items()}
+    nf = ac_solve(ac_parameters(columns, ratios), [f])["NF"][..., 0]
+    below = nf <= nf_db
+    first = np.argmax(below, axis=-1)
+    found = below.any(axis=-1)
+    i = np.clip(first, 1, len(ratios) - 1)
+    hi = np.take_along_axis(nf, i[..., None], -1)[..., 0]
+    lo = np.take_along_axis(nf, (i - 1)[..., None], -1)[..., 0]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        t = (lo - nf_db) / (lo - hi)
+    ratio = ratios[i - 1] + t * (ratios[i] - ratios[i - 1])
+    return np.where(found, np.where(first > 0, ratio, ratios[0]), np.nan)
+
+
 def second_stage(op, ratio):
     """ID2, W2, R2 and the capacitances of M2 for ID2 = ratio * ID1."""
     id2 = ratio * op["id1"]
     w2 = id2 / op["jd2"]
-    return dict(id2=id2, w2=w2, r2=op["vr2"] / id2, cgg2=w2 * op["cgg_w2"], cgd2=w2 * op["cgd_w2"])
+    return dict(id2=id2, w2=w2, r2=op["vr2"] / id2, cgg2=w2 * op["cgg_w2"], cgd2=w2 * op["cgd_w2"], cdd2=w2 * op["cdd_w2"])
 
 
 def input_cutoff(op, ratio, miller=False):
@@ -165,16 +266,18 @@ def input_cutoff(op, ratio, miller=False):
 
 class Design:
     """One design point of the sizing as plain numbers: `d` holds `size`'s quantities (and ID2, W2, R2, the
-    capacitances and the noise terms for the chosen ID2/ID1). Give `nf_db` (lookup noise figure at which ID2/ID1 is
-    set) or `ratio`. `vds2` is VDD - VR1 by default (Example 5.4); Example 5.5 gives the VDS2 of the HD2 null."""
+    capacitances and the noise terms for the chosen ID2/ID1). Give `nf_db` (the noise figure at which ID2/ID1 is
+    set: from the exact analysis at low frequency, or with `sizing="book"` from the book's formulas) or `ratio`. `vds2` is
+    VDD - VR1 by default (Example 5.4); Example 5.5 gives the VDS2 of the HD2 null. In `d`, F, NF and f1 to f4 are the
+    book's formulas; the entries ending in `_lf` are the exact analysis at low frequency; `ac` gives it at any frequency."""
 
-    def __init__(self, mos1, mos2, gm_id2, L, vr1, vds2=None, nf_db=None, ratio=None):
+    def __init__(self, mos1, mos2, gm_id2, L, vr1, vds2=None, nf_db=None, ratio=None, sizing="exact"):
         self.mos1, self.mos2, self.L = mos1, mos2, L
         cs = cs_stage(mos2, np.atleast_1d(float(gm_id2)), L, VDD - vr1 if vds2 is None else vds2)
         self.op = size(mos1, cs, L, vr1)
         self.valid = bool(np.isfinite(self.op["vgs1"][0]))
         if ratio is None:
-            ratio = float(ratio_for_nf(self.op, nf_db)[0][0])
+            ratio = float(ratio_for_nf(self.op, nf_db, exact=sizing == "exact")[0][0])
         self.ratio = float(ratio)
         d = {key: float(np.ravel(value)[0]) for key, value in self.op.items()}
         second, noise = second_stage(self.op, self.ratio), noise_factor(self.op, self.ratio)
@@ -186,9 +289,15 @@ class Design:
         d["itot"] = d["id1"] + d["id2"]
         d["headroom"] = d["vds1"] - d["vdsat1"]
         d["gm2"], d["gds2"] = d["id2"] * d["gm_id2"], d["id2"] * d["gds_id2"]
-        lf = lf_noise(d["gm1"], d["gmb1"], d["gds1"], d["gam1"], d["gm2"], d["gds2"], d["gam2"], d["r1"], d["r2"], d["rb"])
-        d.update(f12_lf=lf["f12"], f3_lf=lf["f3"], F_lf=lf["F"], NF_lf=10 * np.log10(lf["F"]), av_lf=lf["av"])
+        self.ac_p = {key: float(np.ravel(value)[0]) for key, value in ac_parameters(self.op, self.ratio, mos2.TEMP).items()}
+        lf = ac_solve(self.ac_p, [LF], mos2.TEMP, flicker=False)
+        d.update(f12_lf=float(lf["f12"][0]), f3_lf=float(lf["f3"][0]), F_lf=float(lf["F"][0]), NF_lf=float(lf["NF"][0]),
+                 av_lf=float(abs(lf["av"][0])), leak=float(lf["leak"][0]))
         self.d = d
+
+    def ac(self, f, flicker=True, **override):
+        """The exact small-signal analysis (`ac_solve`) at the frequencies f; `override` replaces elements of `ac_parameters`."""
+        return ac_solve({**self.ac_p, **override}, f, self.mos2.TEMP, flicker)
 
     def __getitem__(self, key):
         return self.d[key]
@@ -365,6 +474,10 @@ def small_signal(tb, name, fmin=1e6, fmax=3e10, points=40, breakdown=True):
     out["fn"] = nz["frequency"].real
     out["F"] = nz["inoise_spectrum"].real ** 2 / (4 * kB * temperature * RS)
     out["NF"] = 10 * np.log10(out["F"])
+    zin = RS * (1 + out["s11"]) / (1 - out["s11"])
+    out["cin"] = (1 / zin).imag / (2 * np.pi * out["f"])   # the capacitance the source sees, from S11
+    out["f3_in"] = crossing(out["f"], np.abs(out["vin"]) / abs(out["vin"][0]), 10 ** (-3 / 20), rising=False)   # -3 dB of vin/vs
+    out["f3_od"] = crossing(out["f"], np.abs(out["vod"]) / abs(out["vod"][0]), 10 ** (-3 / 20), rising=False)   # -3 dB of vod/vs
     if breakdown:
         fb = sim.raw(f"{name}_noise3.raw")["inoise_spectrum"].real ** 2 / (4 * kB * temperature * RS)
         fc = sim.raw(f"{name}_noise5.raw")["inoise_spectrum"].real ** 2 / (4 * kB * temperature * RS)
@@ -372,6 +485,19 @@ def small_signal(tb, name, fmin=1e6, fmax=3e10, points=40, breakdown=True):
         out["F4"] = out["F"] - fc          # RB
         out["F12"] = out["F"] - 1 - out["F3"] - out["F4"]  # M1 and M2
     return out
+
+
+def psp_transcapacitances(tb, name):
+    """The three elements of the capacitance matrix that the tables lack, read from the simulator's operating point in the
+    form `Design.ac` takes as overrides: the drain charge of M2 against the gate voltage (`c_dg2`, with the gate-drain
+    overlap) and the drain and source charges of M1 against each other's voltage (`c_ds1`, `c_sd1`)."""
+    lines = []
+    for m, mos in (("M1", tb.mos1), ("M2", tb.mos2)):
+        probe = "@" + mos.probe(m)
+        for key in ("cdg", "cds", "csd", "cgdol"):
+            lines += [f"let {m.lower()}_{key} = {probe}[{key}]", f"print {m.lower()}_{key}"]
+    sim = spice.run(name, [f"* {name}", *tb.lines(), ".control", "op", *lines, ".endc", ".end"])
+    return dict(c_dg2=-(sim["m2_cdg"] + sim["m2_cgdol"]), c_ds1=-sim["m1_cds"], c_sd1=-sim["m1_csd"])
 
 
 def at_frequency(f, y, f0):
@@ -412,12 +538,21 @@ def transient_harmonics(tb, name, pin_dbm, f0=1e8, cycles=CYCLES, settle=SETTLE,
     period = 1 / f0
     # 1 F capacitors make the transient's step control collapse (their charge dwarfs every rounding error): 1 uF
     # and 100 uF keep the time constants (150 us, 1e5 s) far above the run (a few hundred ns)
-    deck = [f"* {name}", *tb.lines(source=f"DC 0 SIN(0 {amp:.10g} {f0:g})", cin=1e-6, cfb=1e-4),
-            options,
-            ".control", "op",
-            f"tran {period / samples:.6g} {(cycles + settle) * period:.6g} 0 {period / (2 * samples):.6g}",
-            "let vod = v(d1) - v(d2)", f"write {name}.raw vod v(vin) v(d1) v(d2)", ".endc", ".end"]
-    sim = spice.run(name, deck)
+    attempts = (options, *TRAN_RETRY) if options == TRAN_OPTIONS else (options,)
+    for k, option in enumerate(attempts):
+        deck = [f"* {name}", *tb.lines(source=f"DC 0 SIN(0 {amp:.10g} {f0:g})", cin=1e-6, cfb=1e-4),
+                option,
+                ".control", "op",
+                f"tran {period / samples:.6g} {(cycles + settle) * period:.6g} 0 {period / (2 * samples):.6g}",
+                "let vod = v(d1) - v(d2)", f"write {name}.raw vod v(vin) v(d1) v(d2)", ".endc", ".end"]
+        try:
+            sim = spice.run(name, deck, timeout=TRAN_TIMEOUT)
+            if k:
+                RETRIED.append(name)
+            break
+        except spice.SimulationError:
+            if k == len(attempts) - 1:
+                raise
     r = sim.raw(f"{name}.raw")
     t = r["time"].real
     out, dc = harmonics(t, r["vod"].real, f0, cycles, samples)

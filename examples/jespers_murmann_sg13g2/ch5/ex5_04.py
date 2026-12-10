@@ -5,6 +5,9 @@ lists the sizing against (gm/ID)2, Figures 5.20 to 5.22 show NF versus ID2/ID1, 
 to 1.8 dB and the input-node cutoff, Table 5.8 the design at NF = 2.3 dB and (gm/ID)2 = 14 S/A, and Table 5.9 and
 Figure 5.23 its SPICE check. (65 nm: ID1 = 1.50 mA, ID2 = 5.24 mA, W1 = 142.7 um, W2 = 448.8 um, Av = 9.08,
 fcin = 4.72 GHz; SPICE NF = 2.31 dB, below 2.5 dB from 10 MHz to 2 GHz.)
+
+The noise figure, the input match and the cutoff of the input node come from the exact small-signal analysis of the
+circuit with the lookups' values (`_lna.ac_solve`), which also sets ID2/ID1; the book's closed forms stay as a comparison.
 """
 
 import numpy as np
@@ -19,6 +22,7 @@ NF_SPEC, NF_DESIGN, GM_ID2_DESIGN = 2.5, 2.3, 14.0
 TABLE_GM_ID = [10.0, 12.0, 14.0, 16.0, 18.0, 20.0]
 F_APP = 2.4e9  # the carrier of Example 5.5; NF here is also listed at this frequency
 POLY_RSQ = 7.0  # ohm per square of the PDK's silicided gate poly (libs.tech/parasitics, typical)
+F_GRID = np.geomspace(1e6, 1e11, 221)  # frequencies of the exact analysis behind the cutoff figure
 # the book's Table 5.7 as corrected by the erratum (65 nm, L = 100 nm), columns (gm/ID)2 = 10 ... 20 S/A
 BOOK_57 = {
     "VGS2 (V)": [0.5838, 0.5397, 0.5054, 0.4777, 0.4542, 0.4333], "abs(Av2)": [3.3657, 3.9632, 4.5422, 5.1050, 5.6539, 6.1907],
@@ -34,6 +38,11 @@ def tag_of(label):
     return "".join(c if c.isascii() and c.isalnum() else "_" for c in label)[:30]
 
 
+def pct(predicted, simulated):
+    """The size of the difference of a simulated value from the prediction, in percent."""
+    return abs(100 * (simulated / predicted - 1))
+
+
 def main():
     std, rfn = tech.device("sg13_lv_nmos"), tech.device("sg13_lv_rf_nmos")
     pstd, prf = tech.device("sg13_lv_pmos"), tech.device("sg13_lv_rf_pmos")
@@ -44,41 +53,63 @@ def main():
     g_curves = np.arange(8.0, 20.01, 2.0)
     op_curves = lna.size(std, lna.cs_stage(std, g_curves, L, VDD - VR), L, VR)
     ratio_axis = np.linspace(1, 15, 281)
-    nf_curves = lna.noise_factor({k: v[:, None] for k, v in op_curves.items()}, ratio_axis[None, :])["NF"]
+    columns = {k: v[:, None] for k, v in op_curves.items()}
+    nf_book_curves = lna.noise_factor(columns, ratio_axis[None, :])["NF"]
+    nf_curves = lna.ac_solve(lna.ac_parameters(columns, ratio_axis[None, :]), [lna.LF], flicker=False)["NF"][..., 0]
 
     g_fine = np.arange(10.0, 20.001, 0.1)
     op_fine = lna.size(std, lna.cs_stage(std, g_fine, L, VDD - VR), L, VR)
     nf_levels = np.round(np.arange(2.5, 1.79, -0.1), 1)
-    id2_levels, w2_levels, fcin_levels = [], [], []
+    id2_levels, w2_levels, fcin_levels, fcin_book_levels = [], [], [], []
     for level in nf_levels:
         ratio, _ = lna.ratio_for_nf(op_fine, level)
         ratio = np.where(ratio > 0, ratio, np.nan)
         sec = lna.second_stage(op_fine, ratio)
         id2_levels.append(sec["id2"])
         w2_levels.append(sec["w2"])
-        fcin_levels.append(lna.input_cutoff(op_fine, ratio))
+        response = lna.ac_solve(lna.ac_parameters(op_fine, ratio), F_GRID, flicker=False)["vin_vs"]
+        fcin_levels.append(lna.cutoff_frequency(F_GRID, response))
+        ratio_book = lna.ratio_for_nf(op_fine, level, exact=False)[0]
+        fcin_book_levels.append(lna.input_cutoff(op_fine, np.where(ratio_book > 0, ratio_book, np.nan)))
     nf_floor = lna.ratio_for_nf(op_fine, 2.0)[1]
+    nf_floor_book = lna.ratio_for_nf(op_fine, 2.0, exact=False)[1]
     w_min = [np.nanmin(w) * 1e6 for w in w2_levels]
     g_wmin = [g_fine[int(np.nanargmin(w))] for w in w2_levels]
 
     designs = {vr: lna.Design(std, std, GM_ID2_DESIGN, L, vr, nf_db=NF_DESIGN) for vr in (0.5, 0.4, 0.3)}
-    d = designs[VR]
+    book_designs = {vr: lna.Design(std, std, GM_ID2_DESIGN, L, vr, nf_db=NF_DESIGN, sizing="book") for vr in (0.5, 0.4, 0.3)}
+    d, d_book = designs[VR], book_designs[VR]
 
     # ---- the book's check in ngspice: the sized design -------------------------------------------------------------
     sim = lna.small_signal(d.testbench(), "ex5_04_main")
+    sim_book = lna.small_signal(d_book.testbench(), "ex5_04_booksized", breakdown=False)
     summary = lna.noise_summary(sim, NF_SPEC, F_APP)
+    summary_book = lna.noise_summary(sim_book, NF_SPEC, F_APP)
+    f_ac, fn = sim["f"], sim["fn"]  # ngspice steps the decades of its AC and noise analyses slightly differently (up to 0.5 % apart)
+    noise_keys = ("F", "NF", "F3", "F4", "F12", "f3", "f4", "f12")
     i_min = int(np.argmin(sim["NF"]))
-    av1, av2 = abs(sim["d1"][0] / sim["vin"][0]), abs(sim["d2"][0] / sim["vin"][0])  # the two paths' gains at the lowest frequency
-    at = lambda key: lna.at_frequency(sim["fn"], sim[key], sim["fn"][i_min])
+    f_min = fn[i_min]
+    ex, ex_ac = d.ac(fn), d.ac(f_ac)  # the exact analysis at the frequencies of the noise and of the AC analysis
+    at_sim = lambda key, f0: lna.at_frequency(fn if key in noise_keys else f_ac, sim[key], f0)
+    at_ex = lambda key, f0: lna.at_frequency(fn if key in noise_keys else f_ac, (ex if key in noise_keys else ex_ac)[key], f0)
+    av1 = lna.at_frequency(f_ac, np.abs(sim["d1"] / sim["vin"]), f_min)
+    av2 = lna.at_frequency(f_ac, np.abs(sim["d2"] / sim["vin"]), f_min)
     op_sim = sim["sim"]
-    ac_f = sim["f"]
-    f3db = lambda y: lna.crossing(ac_f, np.abs(y) / abs(y[0]), 10 ** (-3 / 20), rising=False)
-    f_in, f_d1, f_d2, f_vod = (f3db(y) for y in (sim["vin"], sim["d1"] / sim["vin"], sim["d2"] / sim["vin"], sim["vod"]))
-    zin = RS * (1 + sim["s11"]) / (1 - sim["s11"])
-    cin_sim = lna.at_frequency(ac_f, (1 / zin).imag / (2 * np.pi * ac_f), 1e8)  # capacitance the source sees at the input, from S11
+    ex_nf_min = float(np.min(ex["NF"]))
+    cin_sim, cin_ex = at_sim("cin", 1e8), at_ex("cin", 1e8)
+    f_in, f_od = sim["f3_in"], sim["f3_od"]
+    f_in_ex, f_od_ex = lna.cutoff_frequency(f_ac, ex_ac["vin_vs"]), lna.cutoff_frequency(f_ac, ex_ac["vod_vs"])
+    # the capacitance the source sees: the book's estimate and the two terms it leaves out
+    a1_ex, a2_ex = abs(ex_ac["a1"][0]), abs(ex_ac["a2"][0])
     cin_book = d["css1"] + d["cgg2"]
-    cin_miller = cin_book + d["cgd2"] * d["a2"]
-    f_cin_sim = 1 / (2 * np.pi * (RS / 2) * cin_sim)
+    cin_miller_book = cin_book + d["cgd2"] * d["a2"]
+    c_miller = d["cgd2"] * a2_ex  # Cgd2 multiplied by the gain of M2
+    c_reflected = d["gds1"] * a1_ex / (1 / d["r1"] + d["gds1"]) * d["cdd1"]  # the drain node of M1 seen through gds1 and the in-phase gain
+    cin_terms = cin_book + c_miller + c_reflected
+    # what the tables lack (transcapacitances of the drain and source charges), taken from the operating point of the simulator
+    ex_tc = d.ac(f_ac, **lna.psp_transcapacitances(d.testbench(), "ex5_04_tc"))
+    tc_effect = 100 * max(abs(lna.at_frequency(f_ac, ex_tc["cin"], 1e8) / cin_ex - 1), abs(lna.cutoff_frequency(f_ac, ex_tc["vin_vs"]) / f_in_ex - 1),
+                          abs(lna.at_frequency(f_ac, ex_tc["NF"], 1e9) / at_ex("NF", 1e9) - 1), abs(lna.at_frequency(f_ac, ex_tc["NF"], F_APP) / at_ex("NF", F_APP) - 1))
 
     # ---- device choice ----------------------------------------------------------------------------------------------
     i_total = d["itot"]
@@ -103,12 +134,13 @@ def main():
     device_sum = {label: lna.noise_summary(run, NF_SPEC, F_APP) for label, run in device_run.items()}
     gate_re = {label: lna.gate_resistance(m2, choice[label]["w2"], L, choice[label]["vgs2"], choice[label]["vds2"], "ex5_04_zg_" + tag_of(label), polarity=pol)
                for label, (m1, m2, pol) in combos.items()}
+    nf_1g_ex = {label: lna.at_frequency(fn, c.ac(fn)["NF"], 1e9) for label, c in choice.items()}
     rows = {}
     for label in combos:
         c, sm = choice[label], device_sum[label]
         rows[label] = {
             "L (µm)": L * 1e6, "W1 (µm)": c["w1"] * 1e6, "W2 (µm)": c["w2"] * 1e6, "ID1 (mA)": c["id1"] * 1e3, "ID2 (mA)": c["id2"] * 1e3,
-            "VDS1 - VDsat1 (V)": c["headroom"], "NF lookups (dB)": c["NF"], "Re Zgate of M2 (Ω)": gate_re[label],
+            "VDS1 - VDsat1 (V)": c["headroom"], "NF lookups (dB)": c["NF_lf"], "NF lookups 1 GHz (dB)": nf_1g_ex[label], "Re Zgate of M2 (Ω)": gate_re[label],
             "NF min (dB)": sm["nf_min"], "NF 1 GHz (dB)": sm["nf_1g"], "NF 2.4 GHz (dB)": sm["nf_app"], "f at 2.5 dB (GHz)": sm["hi"] / 1e9,
         }
     for label in combos:
@@ -176,7 +208,8 @@ def main():
         h = lna.Design(hv, hv, GM_ID2_DESIGN, hv.lmin, VR, nf_db=NF_DESIGN)
         hv_rows[name] = (hv, h, {
             "L (µm)": hv.lmin * 1e6, "W1 (µm)": h["w1"] * 1e6 if h.valid else "n/a", "W2 (µm)": h["w2"] * 1e6, "ID1 (mA)": h["id1"] * 1e3,
-            "ID2 (mA)": h["id2"] * 1e3, "VDS1 - VDsat1 (V)": h["headroom"] if h.valid else "no solution", "NF lookups (dB)": h["NF"],
+            "ID2 (mA)": h["id2"] * 1e3, "VDS1 - VDsat1 (V)": h["headroom"] if h.valid else "no solution", "NF lookups (dB)": h["NF_lf"],
+            "NF lookups 1 GHz (dB)": lna.at_frequency(fn, h.ac(fn)["NF"], 1e9) if h.valid else "n/a",
             "Re Zgate of M2 (Ω)": "n/a", "NF min (dB)": "n/a", "NF 1 GHz (dB)": "n/a", "NF 2.4 GHz (dB)": "n/a", "f at 2.5 dB (GHz)": "n/a",
             "verdict": f"needs a 3.3 V supply; at {VDD:g} V VDS1 = {h['vds1']:.3f} V and fT2 = {h['ft2'] / 1e9:.1f} GHz; sized for NF = {NF_DESIGN:g} dB, lookups only",
         })
@@ -188,7 +221,10 @@ def main():
         (lambda dd=dd, k=k: lna.small_signal(dd.testbench(), f"ex5_04_len{k}")) for k, dd in enumerate(length_designs)
     ])
     length_sum = [lna.noise_summary(r, NF_SPEC, F_APP) for r in length_runs]
-    length_f3 = [100 * (lna.at_frequency(r["fn"], r["F3"], s["f_min"]) / dd["f3"] - 1) for r, s, dd in zip(length_runs, length_sum, length_designs)]
+    length_ex = [dd.ac(r["fn"]) for dd, r in zip(length_designs, length_runs)]
+    length_f3_book = [100 * (lna.at_frequency(r["fn"], r["F3"], s["f_min"]) / dd["f3"] - 1) for r, s, dd in zip(length_runs, length_sum, length_designs)]
+    length_f3_ex = [100 * (lna.at_frequency(r["fn"], r["F3"], s["f_min"]) / lna.at_frequency(r["fn"], e["f3"], s["f_min"]) - 1)
+                    for r, s, e in zip(length_runs, length_sum, length_ex)]
 
     # ======================================================================================================================
     rep = Report("5.4", "Sizing the LNA for a given noise figure", pages="266-274")
@@ -200,29 +236,37 @@ def main():
         In the book's 65 nm process the design at NF = {NF_DESIGN:g} dB and (gm/ID)2 = {GM_ID2_DESIGN:g} S/A has ID1 = {BOOK['id1']:g} mA, ID2 = {BOOK['id2']:g} mA, W1 = {BOOK['w1']:g} µm,
         W2 = {BOOK['w2']:g} µm, Av = {BOOK['av']:g} and an input cutoff of {BOOK['fcin']:g} GHz; SPICE gives NF = 2.31 dB at 0.9 GHz and NF ≤ 2.5 dB from 10 MHz to 2 GHz.
     """)
+    rep.text(f"""
+        What differs here: the noise figure, the input match and the input-node cutoff are predicted by the exact small-signal analysis of the circuit, built from the same
+        lookups (gm, gmb, gds, the capacitances at the source and drain nodes, the thermal and flicker noise currents, R1, R2, RB and the {RS:g} Ω source), and ID2/ID1 is set with it for
+        NF = {NF_DESIGN:g} dB. The book's closed forms are kept and compared with it where they differ.
+    """)
 
     # ---- device choice ----------------------------------------------------------------------------------------------
     rep.heading("Device choice")
     rep.candidates(
         {**rows, **{name: {k: v for k, v in row.items()} for name, (_, _, row) in hv_rows.items()}}, winner,
         caption=f"Each LV device at (gm/ID)2 = {GM_ID2_DESIGN:g} S/A, VR = {VR:g} V, its shortest channel and the supply current {eng(i_total, 'A')} of the sizing at NF = {NF_DESIGN:g} dB; "
-                f"noise from ngspice with RS as the reference. RF devices are m cells of the tables' 40 µm (20 fingers), standard ones one device with fingers of about 2 µm. "
-                f"Re Zgate is the real part of the gate impedance of M2 at 1 GHz; 'f at 2.5 dB' is the upper edge of the band with NF ≤ {NF_SPEC:g} dB.",
+                f"'NF lookups' is the exact analysis, in the middle of the band and at 1 GHz; the other noise columns are from ngspice with RS as the reference. RF devices are m cells of the tables' 40 µm "
+                f"(20 fingers), standard ones one device with fingers of about 2 µm. Re Zgate is the real part of the gate impedance of M2 at 1 GHz; 'f at 2.5 dB' is the upper edge of the band with NF ≤ {NF_SPEC:g} dB.",
     )
     nmos, rfmos = rows[winner], rows[rf_label]
     at_bias = dict(GM_ID=GM_ID2_DESIGN, VDS=VDD - VR, L=L)
-    100 * (rfn.lookup("CGD_W", **at_bias) / std.lookup("CGD_W", **at_bias) - 1)
-    100 * (rfn.lookup("CDD_W", **at_bias) / std.lookup("CDD_W", **at_bias) - 1)
+    cgd_excess = 100 * (rfn.lookup("CGD_W", **at_bias) / std.lookup("CGD_W", **at_bias) - 1)
+    cdd_excess = 100 * (rfn.lookup("CDD_W", **at_bias) / std.lookup("CDD_W", **at_bias) - 1)
     gamma_ratio = lna.gamma(pstd, **at_bias) / lna.gamma(std, **at_bias)
     hv_n = hv_rows["sg13_hv_nmos"]
     vt_hv = hv_n[0].lookup("VT", GM_ID=GM_ID2_DESIGN, VDS=VDD - VR, L=hv_n[0].lmin)
+    rf_edge = rfmos["f at 2.5 dB (GHz)"]
+    rf_clause = f"the RF nMOS up to {rf_edge:.2f} GHz" if np.isfinite(rf_edge) else f"the RF nMOS never gets there, its lowest NF being {rfmos['NF min (dB)']:.2f} dB"
     rep.text(f"""
-        The deciding figure is the width of the band in which NF stays within {NF_SPEC:g} dB (the book itself says that the band's upper edge grows when the capacitances shrink). The lookups cannot rank the n-channel
-        variants, because the standard and the RF nMOS have identical DC and noise tables, so the book's formula gives {NF_DESIGN:g} dB for both; the ranking comes from ngspice. The supply of {VDD:g} V fixes the low-voltage devices: the 3.3 V
-        nMOS has a threshold of {vt_hv:.2f} V, leaves only VDS1 = {hv_n[1]['vds1']:.3f} V for M1 at VR = {VR:g} V and has fT2 = {hv_n[1]['ft2'] / 1e9:.1f} GHz. The standard nMOS keeps NF ≤ {NF_SPEC:g} dB up to
-        {nmos['f at 2.5 dB (GHz)']:.2f} GHz and the RF nMOS up to {rfmos['f at 2.5 dB (GHz)']:.2f} GHz (at 2.4 GHz, outside both bands, NF = {nmos['NF 2.4 GHz (dB)']:.2f} and {rfmos['NF 2.4 GHz (dB)']:.2f} dB). M2 decides, as the mixed rows
-        show. The p-channel devices need {choice['sg13_lv_pmos (M1 and M2)']['w2'] / choice[winner]['w2']:.1f} times the width for the same ID2 and have {gamma_ratio:.2f} times the thermal-noise factor of the n-channel ones, so even
-        the lookups give NF = {choice['sg13_lv_pmos (M1 and M2)']['NF']:.2f} dB.
+        The deciding figure is the width of the band in which NF stays within {NF_SPEC:g} dB (the book itself says that the band's upper edge grows when the capacitances shrink). The supply of {VDD:g} V fixes
+        the low-voltage devices: the 3.3 V nMOS has a threshold of {vt_hv:.2f} V, leaves only VDS1 = {hv_n[1]['vds1']:.3f} V for M1 at VR = {VR:g} V and has fT2 = {hv_n[1]['ft2'] / 1e9:.1f} GHz.
+        The standard nMOS keeps NF ≤ {NF_SPEC:g} dB up to {nmos['f at 2.5 dB (GHz)']:.2f} GHz; {rf_clause} (at 2.4 GHz, outside the bands, NF = {nmos['NF 2.4 GHz (dB)']:.2f} and
+        {rfmos['NF 2.4 GHz (dB)']:.2f} dB); M2 decides, as the mixed rows show. The lookups see the RF device through its tables, which carry {cgd_excess:.0f} % more gate-drain and {cdd_excess:.0f} % more drain capacitance than the
+        standard ones but not its gate and substrate resistances: at 1 GHz the exact analysis gives {nmos['NF lookups 1 GHz (dB)']:.2f} dB for the standard and {rfmos['NF lookups 1 GHz (dB)']:.2f} dB for the RF nMOS, ngspice
+        {nmos['NF 1 GHz (dB)']:.2f} and {rfmos['NF 1 GHz (dB)']:.2f} dB, so the resistances account for the rest of the gap (next table). The p-channel devices need {choice['sg13_lv_pmos (M1 and M2)']['w2'] / choice[winner]['w2']:.1f} times
+        the width for the same ID2 and have {gamma_ratio:.2f} times the thermal-noise factor of the n-channel ones; their NF in the middle of the band is {choice['sg13_lv_pmos (M1 and M2)']['NF_lf']:.2f} dB in the lookups.
     """)
     rep.table(
         ["Case", "NF 1 GHz (dB)", "NF 2.4 GHz (dB)", "f at 2.5 dB (GHz)", "Effect on NF at 2.4 GHz (dB)"], att_rows,
@@ -251,16 +295,17 @@ def main():
     """)
 
     rep.table(
-        ["L (µm)", "W2 (µm)", "ID2 (mA)", "fcin (GHz)", "NF min (dB)", "NF 1 GHz (dB)", "NF 2.4 GHz (dB)", "f at 2.5 dB (GHz)", "F3, ngspice against lookups (%)"],
-        [[dd.L * 1e6, dd["w2"] * 1e6, dd["id2"] * 1e3, dd["fcin"] / 1e9, s["nf_min"], s["nf_1g"], s["nf_app"], s["hi"] / 1e9, f3]
-         for dd, s, f3 in zip(length_designs, length_sum, length_f3)],
-        caption=f"Channel length of the standard nMOS at (gm/ID)2 = {GM_ID2_DESIGN:g} S/A and NF = {NF_DESIGN:g} dB (lookups); the last column is the "
-                f"difference of the simulated F3 (R1, R2) from the book's formula.",
+        ["L (µm)", "W2 (µm)", "ID2 (mA)", "NF min (dB)", "NF min, exact (dB)", "NF 1 GHz (dB)", "NF 2.4 GHz (dB)", "f at 2.5 dB (GHz)", "F3 against the book's formula (%)", "F3 against the exact analysis (%)"],
+        [[dd.L * 1e6, dd["w2"] * 1e6, dd["id2"] * 1e3, s["nf_min"], float(np.min(e["NF"])), s["nf_1g"], s["nf_app"], s["hi"] / 1e9, fb, fe]
+         for dd, s, e, fb, fe in zip(length_designs, length_sum, length_ex, length_f3_book, length_f3_ex)],
+        caption=f"Channel length of the standard nMOS at (gm/ID)2 = {GM_ID2_DESIGN:g} S/A, each sized for NF = {NF_DESIGN:g} dB by the exact analysis; the last two columns are the "
+                f"difference of the simulated F3 (R1, R2) from the book's formula and from the exact analysis.",
     )
     rep.text(f"""
         The shortest channel, {eng(L, 'm')}, is the one the process offers nearest to the book's 100 nm, and it also gives the widest band:
         longer channels need more width and capacitance for the same noise and the band below {NF_SPEC:g} dB shrinks from
-        {length_sum[0]['hi'] / 1e9:.2f} GHz to {length_sum[-1]['hi'] / 1e9:.2f} GHz at {eng(lengths[-1], 'm')}.
+        {length_sum[0]['hi'] / 1e9:.2f} GHz to {length_sum[-1]['hi'] / 1e9:.2f} GHz at {eng(lengths[-1], 'm')}. The book's F3 is {abs(length_f3_book[0]):.0f} % off at the shortest channel and {abs(length_f3_book[-1]):.0f} % at the longest,
+        the exact analysis within {max(abs(x) for x in length_f3_ex):.2f} % at all four.
     """)
 
     # ---- design ---------------------------------------------------------------------------------------------------
@@ -294,14 +339,15 @@ def main():
     """)
 
     fig, ax = figure()
-    for g, curve in zip(g_curves, nf_curves):
-        ax.plot(ratio_axis, curve, label=f"{g:g}")
-    ax.axhline(NF_SPEC, color="k", linestyle="--", linewidth=0.9)
+    for k, (g, curve) in enumerate(zip(g_curves, nf_curves)):
+        ax.plot(ratio_axis, curve, color=f"C{k}", label=f"{g:g}")
+        ax.plot(ratio_axis, nf_book_curves[k], color=f"C{k}", linestyle="--", linewidth=0.8)
+    ax.axhline(NF_SPEC, color="k", linestyle=":", linewidth=0.9)
     ax.set_xlabel("ID2/ID1")
     ax.set_ylabel("NF (dB)")
     ax.set_ylim(0, 5)
     ax.legend(title="(gm/ID)2 (S/A)", ncol=2)
-    rep.figure(fig, "nf_ratio", f"LNA noise figure versus ID2/ID1 for various (gm/ID)2 (the book's Figure 5.20); the dashed line is {NF_SPEC:g} dB.")
+    rep.figure(fig, "nf_ratio", f"LNA noise figure versus ID2/ID1 for various (gm/ID)2 (the book's Figure 5.20): the exact analysis (solid) and the book's formula (dashed); the dotted line is {NF_SPEC:g} dB.")
 
     fig, axes = figure(2, 1, size=(6.4, 6.4), sharex=True)
     for level, i2, w2 in zip(nf_levels, id2_levels, w2_levels):
@@ -315,29 +361,31 @@ def main():
     axes[0].legend(title="NF (dB)", ncol=2)
     axes[0].set_title("(a)", loc="left")
     axes[1].set_title("(b)", loc="left")
-    rep.figure(fig, "id2_w2", f"(a) ID2 and (b) W2 against (gm/ID)2 for noise figures from {nf_levels[0]:g} dB to {nf_levels[-1]:g} dB in steps of 0.1 dB (the book's Figure 5.21).")
+    rep.figure(fig, "id2_w2", f"(a) ID2 and (b) W2 against (gm/ID)2 for noise figures from {nf_levels[0]:g} dB to {nf_levels[-1]:g} dB in steps of 0.1 dB (the book's Figure 5.21), from the exact analysis.")
 
     fig, ax = figure()
-    for level, fc in zip(nf_levels, fcin_levels):
-        ax.plot(g_fine, fc / 1e9, label=f"{level:g}")
+    for k, (level, fc, fb) in enumerate(zip(nf_levels, fcin_levels, fcin_book_levels)):
+        ax.plot(g_fine, fc / 1e9, color=f"C{k}", label=f"{level:g}")
+        ax.plot(g_fine, fb / 1e9, color=f"C{k}", linestyle="--", linewidth=0.8)
     ax.set_xlabel("(gm/ID)2 (S/A)")
-    ax.set_ylabel("fcin (GHz)")
+    ax.set_ylabel("Cutoff of the input node (GHz)")
     ax.set_ylim(0, 10)
     ax.legend(title="NF (dB)", ncol=2)
-    rep.figure(fig, "fcin", "Approximate cutoff frequency of the input node, Rin = RS/2 with Cin = Css1 + Cgg2 (the book's Figure 5.22).")
+    rep.figure(fig, "fcin", "Cutoff frequency of the input node against (gm/ID)2 for the same noise figures (the book's Figure 5.22): the -3 dB frequency of vin/vs from the exact analysis (solid) and "
+                            "the book's estimate, Rin = RS/2 with Cin = Css1 + Cgg2 (dashed, sized with the book's noise formula).")
     rep.text(f"""
         Increasing ID2 lowers the noise figure at every (gm/ID)2, down to a floor that F1, F4 and the R1 term of F3 leave at infinite current:
-        {nf_floor[0]:.2f} dB at (gm/ID)2 = {g_fine[0]:g} S/A and {nf_floor[-1]:.2f} dB at {g_fine[-1]:g} S/A. For each NF there is a (gm/ID)2 that minimises the width:
-        {g_wmin[0]:.1f} S/A ({w_min[0]:.0f} µm) for {nf_levels[0]:g} dB, {g_wmin[-1]:.1f} S/A ({w_min[-1]:.0f} µm) for {nf_levels[-1]:g} dB. The cutoff of the input node falls as
-        (gm/ID)2 grows, as in the book: along the {nf_levels[0]:g} dB curve from {np.nanmax(fcin_levels[0]) / 1e9:.1f} GHz to {fcin_levels[0][-1] / 1e9:.1f} GHz at (gm/ID)2 = {g_fine[-1]:g} S/A,
-        and it is lower at lower NF because ID2, and with it W2 and Cgg2, grow.
+        {nf_floor[0]:.2f} dB at (gm/ID)2 = {g_fine[0]:g} S/A and {nf_floor[-1]:.2f} dB at {g_fine[-1]:g} S/A with the exact analysis ({nf_floor_book[0]:.2f} and {nf_floor_book[-1]:.2f} dB with the book's formula, which neglects the loading of R1 by gds1).
+        For each NF there is a (gm/ID)2 that minimises the width: {g_wmin[0]:.1f} S/A ({w_min[0]:.0f} µm) for {nf_levels[0]:g} dB, {g_wmin[-1]:.1f} S/A ({w_min[-1]:.0f} µm) for {nf_levels[-1]:g} dB. The exact cutoff of the input node
+        along the {nf_levels[0]:g} dB curve is {fcin_levels[0][0] / 1e9:.1f} GHz at (gm/ID)2 = {g_fine[0]:g} S/A and {fcin_levels[0][-1] / 1e9:.1f} GHz at {g_fine[-1]:g} S/A, and it is lower at lower NF because ID2, and with it W2 and Cgg2, grow;
+        the book's estimate, which leaves out the Miller effect and the drain node of M1, lies {np.nanmean([np.nanmean(b / c) for b, c in zip(fcin_book_levels, fcin_levels)]):.1f} times higher on average.
     """)
 
-    cols = ["VR (V)", "VB (V)", "Av", "VDS1 (V)", "VDS2 (V)", "fT2 (GHz)", "fT1 (GHz)", "fcin (GHz)", "R1 (Ω)", "R2 (Ω)", "RB (Ω)", "ID1 (mA)", "ID2 (mA)", "W1 (µm)", "W2 (µm)", "VDS1 - VDsat1 (V)"]
-    rep.table(cols, [[vr, dd["vb"], dd["av"], dd["vds1"], dd["vds2"], dd["ft2"] / 1e9, dd["ft1"] / 1e9, dd["fcin"] / 1e9, dd["r1"], dd["r2"], dd["rb"],
+    cols = ["VR (V)", "VB (V)", "Av", "VDS1 (V)", "VDS2 (V)", "fT2 (GHz)", "fT1 (GHz)", "fcin (GHz)", "-3 dB of vin/vs (GHz)", "R1 (Ω)", "R2 (Ω)", "RB (Ω)", "ID1 (mA)", "ID2 (mA)", "W1 (µm)", "W2 (µm)", "VDS1 - VDsat1 (V)"]
+    rep.table(cols, [[vr, dd["vb"], dd["av"], dd["vds1"], dd["vds2"], dd["ft2"] / 1e9, dd["ft1"] / 1e9, dd["fcin"] / 1e9, lna.cutoff_frequency(F_GRID, dd.ac(F_GRID)["vin_vs"]) / 1e9, dd["r1"], dd["r2"], dd["rb"],
                       dd["id1"] * 1e3, dd["id2"] * 1e3, dd["w1"] * 1e6, dd["w2"] * 1e6, dd["headroom"]] for vr, dd in designs.items()],
-              caption=f"Table 5.8: design for NF = {NF_DESIGN:g} dB and (gm/ID)2 = {GM_ID2_DESIGN:g} S/A with three resistor voltage drops "
-                      f"(VB = VGS1 + VGS2 is the gate voltage of M1; the erratum of p. 194 names that column VB; fT2 is a column the book does not give).")
+              caption=f"Table 5.8: design for NF = {NF_DESIGN:g} dB and (gm/ID)2 = {GM_ID2_DESIGN:g} S/A with three resistor voltage drops, ID2/ID1 from the exact analysis "
+                      f"(VB = VGS1 + VGS2 is the gate voltage of M1; the erratum of p. 194 names that column VB; fT2 is a column the book does not give; fcin is the book's estimate and the next column the exact analysis).")
     k14 = TABLE_GM_ID.index(GM_ID2_DESIGN)
     bv = lambda key: BOOK_57[key][k14]  # the book's own value of Table 5.7 at (gm/ID)2 = 14 S/A, the column of its Table 5.8 row
     rep.table(
@@ -352,10 +400,23 @@ def main():
     )
     rep.text(f"""
         VR = {VR:g} V is kept as in the book: with VR = 0.5 V the drain of M1 is only {designs[0.5]['headroom'] * 1e3:.0f} mV above its VDsat1 and fT1 falls to
-        {designs[0.5]['ft1'] / 1e9:.1f} GHz; with 0.3 V the gain falls to Av = {designs[0.3]['av']:.2f} and ID2 rises to {designs[0.3]['id2'] * 1e3:.2f} mA. W2 is
-        {d['w2'] / (BOOK['w2'] * 1e-6):.1f} times the book's ({d['w2'] * 1e6:.0f} µm): the current density of this process at (gm/ID)2 = {GM_ID2_DESIGN:g} S/A is {d['jd2']:.2f} A/m
-        and ID2 is {d['id2'] / (BOOK['id2'] * 1e-3):.2f} times larger ({d['id2'] * 1e3:.2f} mA), because the thermal-noise factor γ2 = {d['gam2']:.2f} and the output
-        conductance ({d['gds_id2']:.2f} S/A) leave less gain per unit of current. fT1 is {d['ft1'] / 1e9:.1f} GHz against {BOOK['ft1']:g} GHz.
+        {designs[0.5]['ft1'] / 1e9:.1f} GHz; with 0.3 V the gain falls to Av = {designs[0.3]['av']:.2f} and ID2 rises to {designs[0.3]['id2'] * 1e3:.2f} mA. ID1 and ID2 are close to the book's ({d['id1'] * 1e3:.2f} and
+        {d['id2'] * 1e3:.2f} mA against {BOOK['id1']:g} and {BOOK['id2']:g} mA) but W2 is {d['w2'] / (BOOK['w2'] * 1e-6):.1f} times the book's ({d['w2'] * 1e6:.0f} µm): the current density of this process at
+        (gm/ID)2 = {GM_ID2_DESIGN:g} S/A is {d['jd2']:.1f} A/m, that of the book's Table 5.8 {BOOK['id2'] * 1e-3 / (BOOK['w2'] * 1e-6):.1f} A/m. fT1 is {d['ft1'] / 1e9:.1f} GHz against {BOOK['ft1']:g} GHz.
+    """)
+    rep.table(
+        ["Quantity", "Sized with the book's formulas", "Sized with the exact analysis"],
+        [["ID2/ID1", d_book.ratio, d.ratio], ["ID2 (mA)", d_book["id2"] * 1e3, d["id2"] * 1e3], ["W2 (µm)", d_book["w2"] * 1e6, d["w2"] * 1e6],
+         ["Supply current ID1 + ID2 (mA)", d_book["itot"] * 1e3, d["itot"] * 1e3], ["NF in the middle of the band, book's formulas (dB)", d_book["NF"], d["NF"]],
+         ["NF in the middle of the band, exact analysis (dB)", d_book["NF_lf"], d["NF_lf"]], ["NF at the minimum, ngspice (dB)", summary_book["nf_min"], summary["nf_min"]],
+         ["NF at 1 GHz, ngspice (dB)", summary_book["nf_1g"], summary["nf_1g"]], ["Upper edge of the band with NF ≤ 2.5 dB, ngspice (GHz)", summary_book["hi"] / 1e9, summary["hi"] / 1e9]],
+        caption=f"The design at VR = {VR:g} V and (gm/ID)2 = {GM_ID2_DESIGN:g} S/A for NF = {NF_DESIGN:g} dB, sized with the book's formulas and with the exact analysis, before and after.",
+    )
+    rep.text(f"""
+        The book's formulas make the circuit noisier than it is, so they ask for too much current: sized with them the design needs ID2/ID1 = {d_book.ratio:.2f}, and ngspice gives {summary_book['nf_min']:.2f} dB at its
+        lowest, {NF_DESIGN - summary_book['nf_min']:.2f} dB under the target. The exact analysis finds {d_book['NF_lf']:.2f} dB at that current and sets ID2/ID1 = {d.ratio:.2f}: ID2 falls from {d_book['id2'] * 1e3:.2f} to {d['id2'] * 1e3:.2f} mA
+        ({100 * (1 - d['id2'] / d_book['id2']):.0f} % less) and W2 from {d_book['w2'] * 1e6:.0f} to {d['w2'] * 1e6:.0f} µm, and ngspice gives {summary['nf_min']:.2f} dB at its lowest, {NF_SPEC - summary['nf_min']:.2f} dB ({100 * (1 - summary['nf_min'] / NF_SPEC):.0f} %)
+        under the {NF_SPEC:g} dB specification. The band with NF ≤ {NF_SPEC:g} dB ends at {summary['hi'] / 1e9:.2f} GHz instead of {summary_book['hi'] / 1e9:.2f} GHz.
     """)
 
     # ---- ngspice ------------------------------------------------------------------------------------------------------
@@ -366,8 +427,14 @@ def main():
         that sets the gate of M1 so that the differential output is zero at DC and is open at every AC frequency. The source is a 1 V AC source behind
         RS = {RS:g} Ω, a 50 Ω port: S11 = 2 v(vin)/vs - 1, the gain is vod/v(vin) with vod = v(d1) - v(d2). Noise: a noise analysis at vod, referred to the source,
         gives the input-referred noise voltage density, and NF = 10 log10(inoise²/(4 k T RS)) at T = 27 °C, the circuit's temperature, so that the noise of
-        RS counts once. Two more runs with R1 and R2, then RB, noiseless give F3 and F4 and, by subtraction, F1 + F2 (the two transistors). The exact rows are the circuit's low-frequency
-        noise from its nodal equations with the lookups' gm, gmb and gds, which includes the output conductances.
+        RS counts once. Two more runs with R1 and R2, then RB, noiseless give F3 and F4 and, by subtraction, F1 + F2 (the two transistors).
+    """)
+    rep.text(f"""
+        The prediction is the exact analysis: the nodal equations of the small-signal circuit with the unknowns vin, d1 and d2, solved at every frequency of the simulation. M1 (gate and bulk at AC ground) contributes
+        gm, gmb, gds and the capacitances Css and Cdd of its source and drain nodes; M2 gm, gds, Cgg, Cgd and Cdd; both their thermal noise current (STH) and flicker noise current (SFL, falling as 1/f); then R1, R2, RB and the source. Every noise source
+        is a current injected into the nodes, and its transfer to vod, from the inverse of the nodal matrix, gives its share of F. The tables do not hold the transcapacitances of the drain and source charges
+        (the cdg, cds and csd of the PSP model; the drain charge of M2 follows the gate through Cgd2, which the analysis includes). Taking them from the operating point of the simulator instead changes the capacitance at the input,
+        its cutoff and the noise figure at 1 and 2.4 GHz by at most {tc_effect:.1f} %, so the analysis uses none.
     """)
     rep.compare([
         ("(gm/ID)2 (S/A)", GM_ID2_DESIGN, op_sim["m2_gm"] / op_sim["m2_id"]),
@@ -377,90 +444,105 @@ def main():
         ("VDS1 (V)", d["vds1"], op_sim["m1_vds"]),
         ("VGS2 (V)", d["vgs2"], op_sim["m2_vgs"]),
         ("VGS1 (V)", d["vgs1"], op_sim["m1_vgs"]),
-        ("Av = vod/vin", d["av"], abs(at("av"))),
-        ("abs(Av1), vd1/vin", d["a2"], av1),
-        ("abs(Av2), vd2/vin", d["a2"], av2),
+        ("Av = vod/vin", abs(at_ex("av", f_min)), abs(at_sim("av", f_min))),
+        ("abs(Av1), vd1/vin", abs(at_ex("a1", f_min)), av1),
+        ("abs(Av2), vd2/vin", abs(at_ex("a2", f_min)), av2),
         ("VB (V)", d["vb"], op_sim["v(g1)"]),
         ("Cin = Css1 + Cgg2 (pF)", cin_book * 1e12, (op_sim["m1_css"] + op_sim["m2_cgg"]) * 1e12),
-        ("NF at the minimum, book's formula (dB)", d["NF"], summary["nf_min"]),
-        ("NF at the minimum, exact circuit (dB)", d["NF_lf"], summary["nf_min"]),
-        ("F at the minimum, book's formula", d["F"], 10 ** (summary["nf_min"] / 10)),
-        ("F3 (R1, R2), book's formula", d["f3"], at("F3")),
-        ("F1 + F2 (M1, M2), book's formula", d["f1"] + d["f2"], at("F12")),
-        ("F1 + F2 (M1, M2), exact circuit", d["f12_lf"], at("F12")),
-        ("F3 (R1, R2), exact circuit", d["f3_lf"], at("F3")),
-        ("F4 (RB)", d["f4"], at("F4")),
-    ], caption=f"Design at VR = {VR:g} V, (gm/ID)2 = {GM_ID2_DESIGN:g} S/A and ID2/ID1 = {d['ratio']:.2f}. The noise rows are at {eng(sim['fn'][i_min], 'Hz')}, where the "
-               f"simulated NF is lowest; the book's noise formula is independent of frequency.")
-    estimates = [
-        ("Capacitance at the input as the source sees it (S11 at 100 MHz), against Css1 + Cgg2 (pF)", cin_book * 1e12, cin_sim * 1e12),
-        ("The same against Css1 + Cgg2 with the Miller effect on Cgd2 (pF)", cin_miller * 1e12, cin_sim * 1e12),
-        ("fcin against the -3 dB frequency of vin/vs (GHz)", d["fcin"] / 1e9, f_in / 1e9),
-        ("fcin with the Miller effect against the same (GHz)", d["fcin_miller"] / 1e9, f_in / 1e9),
-    ]
-    rep.table(["Hand estimate of the input node", "Estimate", "ngspice", "Difference"], [[q, e, s, f"{100 * (s / e - 1):+.1f} %"] for q, e, s in estimates],
-              caption="The book's estimate of the input node (a first-order RC built from the capacitances of the lookups) against the simulation. It is a simplification of the circuit's "
-                      "response, not a prediction of the tables, and is kept apart from the lookup-against-ngspice table above.")
+        ("NF at the minimum (dB)", ex_nf_min, summary["nf_min"]),
+        ("F at the minimum", 10 ** (ex_nf_min / 10), 10 ** (summary["nf_min"] / 10)),
+        ("F1 + F2 (M1, M2), at the frequency of the simulated minimum", ex["f12"][i_min], sim["F12"][i_min]),
+        ("F3 (R1, R2), same frequency", ex["f3"][i_min], sim["F3"][i_min]),
+        ("F4 (RB), same frequency", ex["f4"][i_min], sim["F4"][i_min]),
+        ("NF at 1 GHz (dB)", at_ex("NF", 1e9), at_sim("NF", 1e9)),
+        ("NF at 2.4 GHz (dB)", at_ex("NF", F_APP), at_sim("NF", F_APP)),
+        ("Capacitance the source sees at 100 MHz, from S11 (pF)", cin_ex * 1e12, cin_sim * 1e12),
+        ("-3 dB frequency of vin/vs (GHz)", f_in_ex / 1e9, f_in / 1e9),
+        ("-3 dB frequency of vod/vs (GHz)", f_od_ex / 1e9, f_od / 1e9),
+        ("Magnitude of S11 at 1 GHz", abs(at_ex("s11", 1e9)), abs(at_sim("s11", 1e9))),
+        ("Magnitude of S11 at 2.4 GHz", abs(at_ex("s11", F_APP)), abs(at_sim("s11", F_APP))),
+    ], caption=f"Design at VR = {VR:g} V, (gm/ID)2 = {GM_ID2_DESIGN:g} S/A and ID2/ID1 = {d['ratio']:.2f}: the lookups (the exact analysis for everything that depends on frequency) against ngspice. The noise rows at the minimum are at "
+               f"{eng(sim['fn'][i_min], 'Hz')}, where the simulated NF is lowest.")
+    rep.book_formula([
+        ("NF at the minimum (dB)", d["NF"], summary["nf_min"]),
+        ("F at the minimum", d["F"], 10 ** (summary["nf_min"] / 10)),
+        ("F1 + F2 (M1, M2)", d["f1"] + d["f2"], sim["F12"][i_min]),
+        ("F3 (R1, R2)", d["f3"], sim["F3"][i_min]),
+        ("Css1 + Cgg2 (pF), against the capacitance the source sees at 100 MHz", cin_book * 1e12, cin_sim * 1e12),
+        ("The same with the Miller effect on Cgd2 (pF)", cin_miller_book * 1e12, cin_sim * 1e12),
+        ("fcin (GHz), against the -3 dB frequency of vin/vs", d["fcin"] / 1e9, f_in / 1e9),
+        ("fcin with the Miller effect (GHz)", d["fcin_miller"] / 1e9, f_in / 1e9),
+    ], caption="The book's closed forms for the same design (the noise terms of p. 270, fcin of p. 272) against ngspice; not part of the lookups' agreement.")
 
     fig, ax = figure()
-    ax.semilogx(sim["fn"], sim["NF"], label=f"{std.name}, (gm/ID)2 = {GM_ID2_DESIGN:g} S/A, ID2 = {eng(d['id2'], 'A')}")
+    ax.semilogx(fn, sim["NF"], label=f"ngspice, {std.name}, (gm/ID)2 = {GM_ID2_DESIGN:g} S/A, ID2 = {eng(d['id2'], 'A')}")
+    ax.semilogx(fn, ex["NF"], "k--", linewidth=1, label="exact analysis, lookups")
     rf_run = device_run[rf_label]
-    ax.semilogx(rf_run["fn"], rf_run["NF"], linewidth=1, label=f"{rfn.name} in cells of 40 µm")
-    ax.axhline(d["NF"], color="k", linestyle="--", linewidth=1, label=f"lookups, {d['NF']:.2f} dB")
-    ax.axhline(NF_SPEC, color="gray", linestyle=":", linewidth=1)
+    ax.semilogx(rf_run["fn"], rf_run["NF"], linewidth=1, label=f"ngspice, {rfn.name} in cells of 40 µm")
+    ax.axhline(NF_SPEC, color="gray", linestyle=":", linewidth=1, label=f"specification, {NF_SPEC:g} dB")
     ax.set_ylim(0, 5)
     ax.set_xlim(1e6, 1e10)
     ax.set_xlabel("Frequency (Hz)")
     ax.set_ylabel("NF (dB)")
     ax.legend(loc="upper center", fontsize=7)
-    rep.figure(fig, "nf_frequency", f"Simulated noise figure against frequency (the book's Figure 5.23), with the RF nMOS for comparison; dotted: {NF_SPEC:g} dB.")
+    rep.figure(fig, "nf_frequency", f"Noise figure against frequency (the book's Figure 5.23): ngspice, the exact analysis and the RF nMOS for comparison; the book's formula gives {d['NF']:.2f} dB in the middle of the band.")
 
     fig, axes = figure(2, 1, size=(6.4, 5.6), sharex=True)
-    axes[0].semilogx(ac_f, 20 * np.log10(abs(sim["s11"])))
+    axes[0].semilogx(f_ac, 20 * np.log10(abs(sim["s11"])), label="ngspice")
+    axes[0].semilogx(f_ac, 20 * np.log10(abs(ex_ac["s11"])), "k--", linewidth=1, label="exact analysis")
     axes[0].axhline(-10, color="gray", linestyle=":", linewidth=1)
     axes[0].set_ylabel("S11 (dB)")
-    axes[1].semilogx(ac_f, abs(sim["av"]), label="abs(vod/vin)")
-    axes[1].semilogx(ac_f, abs(sim["vod"]), label="abs(vod/vs)")
+    axes[0].legend(fontsize=8)
+    axes[1].semilogx(f_ac, abs(sim["av"]), color="C0", label="abs(vod/vin)")
+    axes[1].semilogx(f_ac, abs(sim["vod"]), color="C1", label="abs(vod/vs)")
+    axes[1].semilogx(f_ac, abs(ex_ac["av"]), "k--", linewidth=1)
+    axes[1].semilogx(f_ac, abs(ex_ac["vod_vs"]), "k--", linewidth=1)
     axes[1].set_ylabel("Gain")
     axes[1].set_xlabel("Frequency (Hz)")
     axes[1].legend()
     axes[0].set_xlim(1e6, 3e10)
-    rep.figure(fig, "s11_gain", "Input reflection and voltage gain of the sized design in ngspice (dotted: -10 dB).")
-    s11_at = lambda f: 20 * np.log10(abs(lna.at_frequency(ac_f, sim["s11"], f)))
+    rep.figure(fig, "s11_gain", "Input reflection and voltage gain of the sized design: ngspice (solid) and the exact analysis (dashed); dotted: -10 dB.")
+    s11_at = lambda f: 20 * np.log10(abs(at_sim("s11", f)))
     rep.text(f"""
         The operating point lands on the lookups (ID1 within {abs(op_sim['m1_id'] / d['id1'] - 1) * 100:.2f} %, ID2 within {abs(op_sim['m2_id'] / d['id2'] - 1) * 100:.2f} %) and the gain is
-        {abs(at('av')):.2f} against {d['av']:.2f}. The input is matched, S11 = {s11_at(1e7):.0f} dB at 10 MHz and {s11_at(1e8):.0f} dB at 100 MHz, and it reaches -10 dB at
-        {lna.crossing(ac_f, 20 * np.log10(abs(sim['s11'])), -10, rising=True) / 1e9:.2f} GHz. The simulated NF is lowest at {eng(sim['fn'][i_min], 'Hz')}: {summary['nf_min']:.2f} dB
-        against {d['NF']:.2f} dB from the lookups (the book: 2.31 dB at 0.9 GHz against 2.30 dB). It stays below {NF_SPEC:g} dB from {eng(summary['lo'], 'Hz')} to
-        {eng(summary['hi'], 'Hz')} (the book: 10 MHz to 2 GHz); below the band the flicker noise of the PSP model takes over, above it the capacitances do.
-        The noise rows say where the lookups differ: F4 is exact and F1 + F2 agrees within {abs(at('F12') / (d['f1'] + d['f2']) - 1) * 100:.1f} %, but F3 is
-        {abs(at('F3') / d['f3'] - 1) * 100:.0f} % lower in ngspice, which is the {d['NF'] - summary['nf_min']:.2f} dB. The book's F3 = (R1 + R2)/Denom takes R1 and R2 as the only loads of
-        the drains, whereas the output conductances of the transistors load them: gds2 R2 = {d['gds_id2'] * d['vr2']:.2f} lowers the share of R2 by 1/(1 + gds2 R2)² =
-        {1 / (1 + d['gds_id2'] * d['vr2']) ** 2:.2f}, and the conductance of M1 acts on R1. The exact nodal analysis with the lookups' small-signal parameters includes all of that and agrees with
-        ngspice: F3 within {abs(at('F3') / d['f3_lf'] - 1) * 100:.1f} %, NF within {abs(d['NF_lf'] - summary['nf_min']):.2f} dB ({d['NF_lf']:.2f} dB against {summary['nf_min']:.2f} dB). The difference shrinks with the channel length
-        (last column of the length table).
+        {abs(at_sim('av', f_min)):.2f} against {abs(at_ex('av', f_min)):.2f} from the analysis. The input is matched, S11 = {s11_at(1e7):.0f} dB at 10 MHz and {s11_at(1e8):.0f} dB at 100 MHz, and it reaches -10 dB at
+        {lna.crossing(f_ac, 20 * np.log10(abs(sim['s11'])), -10, rising=True) / 1e9:.2f} GHz. The simulated NF is lowest at {eng(f_min, 'Hz')}: {summary['nf_min']:.2f} dB
+        against {ex_nf_min:.2f} dB from the exact analysis and {d['NF']:.2f} dB from the book's formula (the book: 2.31 dB at 0.9 GHz against 2.30 dB). It stays below {NF_SPEC:g} dB from {eng(summary['lo'], 'Hz')} to
+        {eng(summary['hi'], 'Hz')} (the book: 10 MHz to 2 GHz); below the band the flicker noise of the PSP model takes over, above it the capacitances do. The analysis follows the whole curve: its NF at 1 MHz is
+        {at_ex('NF', 1e6):.2f} dB against {at_sim('NF', 1e6):.2f} dB, at 10 MHz {at_ex('NF', 1e7):.2f} against {at_sim('NF', 1e7):.2f} dB, at 1 GHz {at_ex('NF', 1e9):.2f} against {at_sim('NF', 1e9):.2f} dB and at 2.4 GHz
+        {at_ex('NF', F_APP):.2f} against {at_sim('NF', F_APP):.2f} dB. F4 agrees within {pct(ex['f4'][i_min], sim['F4'][i_min]):.2f} %, F3 within {pct(ex['f3'][i_min], sim['F3'][i_min]):.2f} % and F1 + F2 within {pct(ex['f12'][i_min], sim['F12'][i_min]):.1f} %
+        ({sim['F12'][i_min] - ex['f12'][i_min]:+.4f} in F, simulated minus exact).
     """)
     rep.text(f"""
-        The cutoff of the input node, which the book's fcin estimates, is {f_in / 1e9:.2f} GHz in ngspice (the -3 dB frequency of vin/vs; vod/vs gives {f_vod / 1e9:.2f} GHz, the outputs d1 and d2 {f_d1 / 1e9:.1f} and {f_d2 / 1e9:.1f} GHz)
-        against fcin = {d['fcin'] / 1e9:.2f} GHz, or {d['fcin_miller'] / 1e9:.2f} GHz when the gate-drain capacitance of M2 counts 1 + |Av2| times instead of once. The reason is the capacitance at the input: from S11 the source sees
-        {cin_sim * 1e12:.2f} pF at low frequency, {cin_sim / cin_book:.1f} times Css1 + Cgg2 and {cin_sim / cin_miller:.2f} times the Miller-corrected sum, and RS/2 with that capacitance gives {f_cin_sim / 1e9:.2f} GHz. The input match and the noise
-        figure degrade with it: at 2.4 GHz S11 = {summary['s11_app']:.1f} dB and NF = {summary['nf_app']:.2f} dB. Example 5.5 sizes the circuit for NF ≤ 2.4 dB at 2.4 GHz.
+        What the book's formulas neglect, and by how much. The noise term F3 = (R1 + R2)/Denom takes R1 and R2 as the only loads of the drains; the output conductances of the transistors load them too: gds2 R2 = {d['gds_id2'] * d['vr2']:.2f}
+        lowers the share of R2 by 1/(1 + gds2 R2)² = {1 / (1 + d['gds_id2'] * d['vr2']) ** 2:.2f}, and gds1 R1 = {d['gds1'] * d['r1']:.2f} acts the same way on R1. That makes the book's F3 {pct(sim['F3'][i_min], d['f3']):.0f} % higher than the simulated one
+        and its NF {d['NF'] - summary['nf_min']:.2f} dB higher (in the book's own SPICE check the formula and the simulator differ by 0.01 dB); here the neglected loading is not small. The estimate of the input capacitance, Css1 + Cgg2 = {cin_book * 1e12:.2f} pF, leaves out two things: the Miller multiplication of Cgd2 by the gain of M2, which the
+        book itself neglects ('for simplicity') and which adds {c_miller * 1e12:.2f} pF, and the capacitance Cdd1 at the drain of M1, which M1's output conductance reflects into the source node through the in-phase gain |Av1| = {a1_ex:.2f}:
+        gds1 |Av1| (R1 ∥ 1/gds1) Cdd1 = {c_reflected * 1e12:.2f} pF. The three terms add up to {cin_terms * 1e12:.2f} pF, against {cin_ex * 1e12:.2f} pF from the exact analysis and {cin_sim * 1e12:.2f} pF from ngspice. With the Miller term alone the estimate
+        is {cin_miller_book * 1e12:.2f} pF ({pct(cin_sim, cin_miller_book):.0f} % low), so the book's fcin = {d['fcin'] / 1e9:.2f} GHz becomes {d['fcin_miller'] / 1e9:.2f} GHz, still above the {f_in / 1e9:.2f} GHz of ngspice (exact analysis: {f_in_ex / 1e9:.2f} GHz),
+        which also depends on the other poles of the circuit (vod/vs: {f_od / 1e9:.2f} GHz in ngspice, {f_od_ex / 1e9:.2f} GHz exact). The input match and the noise figure degrade with it: at 2.4 GHz S11 = {summary['s11_app']:.1f} dB and NF = {summary['nf_app']:.2f} dB.
+        Example 5.5 sizes the circuit for NF ≤ 2.4 dB at 2.4 GHz.
     """)
 
     # ---- differences ----------------------------------------------------------------------------------------------------
     rep.heading("Differences from the book")
     rep.bullets([
-        f"The channel length is {eng(L, 'm')}, the process's shortest, in place of 100 nm. The sizing trend of Table 5.7 and the shape of Figures 5.20 to 5.22 follow the book; the widths and currents are larger and fT1 is {d['ft1'] / 1e9:.1f} GHz against 22 GHz.",
+        f"The channel length is {eng(L, 'm')}, the process's shortest, in place of 100 nm. The sizing trend of Table 5.7 and the shape of Figures 5.20 to 5.22 follow the book; the currents are close to the book's, the widths are larger (W2 is {d['w2'] / (BOOK['w2'] * 1e-6):.1f} times the book's) and fT1 is {d['ft1'] / 1e9:.1f} GHz against 22 GHz.",
         f"The corrected Table 5.7 and the erratum F = 1 + F1 + F2 + F3 + F4 are used. The thermal-noise factor γ is taken at each transistor's own bias (M1 at VGS1, VDS1 and VSB = VGS2; M2 at VDS2 = {VDD - VR:g} V); the book's code reads it at the default VDS for both.",
-        f"The specification is kept: NF ≤ {NF_SPEC:g} dB is met by the design (lookups {d['NF']:.2f} dB, ngspice {summary['nf_min']:.2f} dB at its lowest). The simulated band of NF ≤ {NF_SPEC:g} dB ends at {eng(summary['hi'], 'Hz')} against 2 GHz in the book, because the 130 nm LV devices are slower than the book's 65 nm ones (fT2 = {d['ft2'] / 1e9:.1f} GHz at this inversion level).",
-        "The book's F3 neglects the loading of R1 and R2 by the output conductance of the transistors; the lookup NF is that much higher than ngspice's, and the exact nodal analysis closes the gap.",
-        f"The book's fcin neglects the Miller effect. The source sees {cin_sim * 1e12:.2f} pF at the input, {cin_sim / cin_book:.1f} times Css1 + Cgg2 and {cin_sim / cin_miller:.2f} times the sum with the Miller effect; the -3 dB frequency of the input node ({f_in / 1e9:.2f} GHz) is still below the {f_cin_sim / 1e9:.2f} GHz that RS/2 gives with that capacitance, because other poles add to it.",
+        f"ID2/ID1 is set with the exact analysis instead of the book's noise formula: {d['ratio']:.2f} instead of {d_book.ratio:.2f}, ID2 = {d['id2'] * 1e3:.2f} mA instead of {d_book['id2'] * 1e3:.2f} mA, W2 = {d['w2'] * 1e6:.0f} µm instead of {d_book['w2'] * 1e6:.0f} µm. The design target NF = {NF_DESIGN:g} dB is the book's; "
+        f"the specification of {NF_SPEC:g} dB is met by ngspice ({summary['nf_min']:.2f} dB at the minimum) with {NF_SPEC - summary['nf_min']:.2f} dB to spare.",
+        f"The simulated band of NF ≤ {NF_SPEC:g} dB ends at {eng(summary['hi'], 'Hz')} against 2 GHz in the book: the 130 nm devices are slower (fT1 = {d['ft1'] / 1e9:.1f} GHz against 22 GHz) and the input node is heavier (Section 'ngspice check').",
+        "The book's F3 neglects the loading of R1 and R2 by the output conductances of the transistors, and its fcin (with or without the Miller effect) the capacitance that M1's drain node reflects into the input; the exact analysis, built from the same lookups, has both and reproduces ngspice.",
     ])
 
     for key, unit in (("w1", "m"), ("w2", "m"), ("id1", "A"), ("id2", "A"), ("r1", "ohm"), ("r2", "ohm"), ("rb", "ohm"), ("vb", "V"), ("av", ""), ("fcin", "Hz"), ("NF", "dB")):
         rep.value(key, d[key], unit)
     rep.value("L", L, "m")
     rep.value("device", std.name)
+    rep.value("ratio", d.ratio, "")
+    rep.value("ratio_book_sizing", d_book.ratio, "")
+    rep.value("id2_book_sizing", d_book["id2"], "A")
+    rep.value("nf_exact_min", ex_nf_min, "dB")
     rep.value("nf_ngspice_min", summary["nf_min"], "dB")
     rep.value("nf_ngspice_2g4", summary["nf_app"], "dB")
     rep.value("band_upper_2g5", summary["hi"], "Hz")
@@ -468,7 +550,7 @@ def main():
     rep.summary(
         f"Balun LNA, NF ≤ {NF_SPEC:g} dB at 50 Ω, VDD = {VDD:g} V",
         f"W1 = {d['w1'] * 1e6:.0f} µm, W2 = {d['w2'] * 1e6:.0f} µm, L = {L * 1e6:.2f} µm, ID1 = {eng(d['id1'], 'A')}, ID2 = {eng(d['id2'], 'A')}; ngspice: NF = {summary['nf_min']:.2f} dB at "
-        f"{eng(sim['fn'][i_min], 'Hz')}, ≤ {NF_SPEC:g} dB up to {eng(summary['hi'], 'Hz')}, {summary['nf_app']:.2f} dB at 2.4 GHz",
+        f"{eng(fn[i_min], 'Hz')}, ≤ {NF_SPEC:g} dB up to {eng(summary['hi'], 'Hz')}, {summary['nf_app']:.2f} dB at 2.4 GHz",
         devices=std.name,
     )
     rep.save()

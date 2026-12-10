@@ -154,6 +154,30 @@ def candidate(name, L, *, corner="tt", temperature=27, fc=FC, noise=NOISE, cs=CS
     return out
 
 
+def candidate_refined(name, L, *, corner="tt", temperature=27, fc=FC, noise=NOISE, cs=CS, fo=FO, gm_id=None):
+    """One device at one length sized with the two-node model (`size_refined_at`): at the inversion level of the least
+    drain current among the buildable ones, or at the given gm/ID. `design` is None where the device cannot reach the
+    specification; `flags` lists what keeps the design from being built (the 3.3 V devices need their supply; they are
+    sized for the circuit's own bias, VDS = VGS, like every device); `book` is the book's flow (`candidate`) for the
+    same device, for the before-and-after comparison; the figure of merit is the drain current."""
+    mos = tech.device(name, corner, temperature)
+    curves = bias_curves(mos, L)
+    out = dict(name=name, mos=mos, L=L, curves=curves, flags=[], design=None, figure=np.nan, g=np.nan,
+               book=candidate(name, L, corner=corner, temperature=temperature, fc=fc, noise=noise, cs=cs, fo=fo, gm_id=gm_id))
+    supply = [f"needs a {mos.vdd:g} V supply"] if mos.family == "hv" else []
+    if gm_id is None:
+        d, designs = least_current_design(curves, L, fc=fc, noise=noise, cs=cs, fo=fo)
+        if d is None:
+            built = [x for x in designs if x is not None]
+            d = min(built, key=lambda x: x["ID"]) if built else None
+    else:
+        d = size_refined_at(bias_model(curves), L, float(gm_id), fc=fc, noise=noise, cs=cs, fo=fo)
+    out["flags"] = supply + refined_problems(d)
+    if d is not None:
+        out.update(design=d, figure=d["ID"], g=d["gm_id"])
+    return out
+
+
 def fc_limit(mos, L, *, at_optimum, noise=NOISE, cs=CS, fo=FO, start=1e9, stop=20e9, step=0.25e9):
     """The highest bandwidth at which an amplifier of this device can be built for the noise target:
     with the K optimum itself buildable (`at_optimum`), or with some inversion level of the sweep.
@@ -193,19 +217,61 @@ def bias_curves(mos, L):
     return curves
 
 
+class BiasModel:
+    """The device along the line VDS = VGS (as the simulation circuit biases it) as smooth functions of VGS: ID, gm,
+    gds, cgs, cgd, cdd, cgg and the drain noise density per metre of width. ID rises by 15 % per 10 mV step in
+    weak inversion, so every quantity is interpolated as its logarithm with a monotone spline."""
+    KEYS = ("id", "gm", "gds", "cgs", "cgd", "cdd", "cgg", "sth")
+
+    def __init__(self, curves):
+        grid = curves["vgs"]
+        good = np.ones(len(grid), dtype=bool)
+        for key in self.KEYS:
+            good &= np.isfinite(curves[key]) & (curves[key] > 0)
+        self.kt4 = curves["kt4"]
+        self.vgs = grid[good]
+        self.splines = {key: PchipInterpolator(self.vgs, np.log(curves[key][good])) for key in self.KEYS}
+        self.fine = np.linspace(self.vgs[0], self.vgs[-1], 4000)
+        self.fine_id = np.exp(self.splines["id"](self.fine))
+        gm_id = np.exp(self.splines["gm"](self.fine) - self.splines["id"](self.fine))
+        top = int(np.argmax(gm_id))  # the strong-inversion side of the gm/ID maximum, as the book's cross-lookup
+        self.top_gm_id = float(gm_id[top])
+        self.strong_vgs, self.strong_gm_id = self.fine[top:], gm_id[top:]
+
+    def at_vgs(self, vgs):
+        """Per metre of width: vgs, and id, gm, gds, cgs, cgd, cdd, cgg, sth, gamma (a dimensionless number)."""
+        out = {"vgs": float(vgs)}
+        for key in self.KEYS:
+            out[key] = float(np.exp(self.splines[key](vgs)))
+        out["gamma"] = out["sth"] / (self.kt4 * out["gm"])
+        return out
+
+    def at_density(self, jd):
+        """The bias with the current density ID/W = jd (A/m)."""
+        return self.at_vgs(float(np.interp(np.log(jd), np.log(self.fine_id), self.fine)))
+
+    def at_gm_id(self, g):
+        """The bias with gm/ID = g on the strong-inversion side; None where the device cannot reach it."""
+        if not (self.strong_gm_id[-1] <= g <= self.strong_gm_id[0]):
+            return None
+        return self.at_vgs(float(np.interp(-g, -self.strong_gm_id, self.strong_vgs)))
+
+
+def bias_model(curves):
+    """The BiasModel of `bias_curves` output (made once and kept in the dict)."""
+    if "_model" not in curves:
+        curves["_model"] = BiasModel(curves)
+    return curves["_model"]
+
+
 def bias_point(curves, W, ID):
     """The device of width W at the current ID on `bias_curves`: VGS (= VDS) and the whole device's gm, gds,
-    cgs, cgd, cdd, cgg, sth and gamma. ID rises by 15 % per 10 mV step in weak inversion, so the curves are
-    interpolated as the logarithm with a monotone spline."""
-    grid, along = curves["vgs"], curves["id"]
-    good = np.isfinite(along) & (along > 0)
-    fine = np.linspace(grid[good][0], grid[good][-1], 4000)
-    vgs = float(np.interp(np.log(ID / W), PchipInterpolator(grid[good], np.log(along[good]))(fine), fine))
-    out = {"vgs": vgs, "vds": vgs}
+    cgs, cgd, cdd, cgg, sth and gamma."""
+    w = bias_model(curves).at_density(ID / W)
+    out = {"vgs": w["vgs"], "vds": w["vgs"]}
     for key in ("gm", "gds", "cgs", "cgd", "cdd", "cgg", "sth"):
-        values = curves[key]
-        out[key] = float(W * np.exp(PchipInterpolator(grid[good], np.log(values[good]))(vgs)))
-    out["gamma"] = out["sth"] / (curves["kt4"] * out["gm"])
+        out[key] = W * w[key]
+    out["gamma"] = w["gamma"]
     return out
 
 
@@ -226,28 +292,130 @@ def corner_curves(name, L, conditions=CONDITIONS):
     return curves
 
 
-def design_near_optimum(mos, L, *, fc=FC, noise=NOISE, cs=CS, fo=FO, fo_max=FO_BUFFER_MAX):
-    """Example 5.8's design at the K optimum for this bandwidth; where the optimum cannot be built
-    (`feasible`), at the buildable inversion level nearest to it. Returns (design, optimum gm/ID),
-    or (None, optimum) if no inversion level of the sweep can be built."""
-    g_opt, _, _, _ = optimum(mos, L, fc=fc, fo=fo)
-    sweep = size(mos, L, GM_ID, fc=fc, noise=noise, cs=cs, fo=fo)
-    good = feasible(sweep, fo_max)
-    if not np.isfinite(g_opt) or not good.any():
-        return None, g_opt
-    i = int(np.argmin(np.where(good, np.abs(GM_ID - g_opt), np.inf)))
-    return size(mos, L, float(GM_ID[i]), fc=fc, noise=noise, cs=cs, fo=fo), g_opt
+# --- sizing with the circuit's exact small-signal model --------------------------------------------------
+
+def model_response(p, cf, cb, *, cs=CS, f_noise=FC):
+    """The two-node model of Figure 5.33 (small_signal) for the device values p, CF and CB: the mid-band gain (at 10 MHz),
+    the -3 dB bandwidth fc in Hz (NaN if the response never falls by 3 dB between 100 MHz and 100 GHz) and the input
+    noise current density at f_noise (A/rtHz)."""
+    d = dict(cf=cf, cb=cb, cs=cs)
+
+    def level(f):
+        gain, _ = small_signal(np.asarray([f]), p, d)
+        return float(np.abs(gain[0]))
+
+    mid = level(1e7)
+    target = mid / np.sqrt(2)
+    lo, hi = np.log(1e8), np.log(1e11)
+    if level(np.exp(lo)) < target or level(np.exp(hi)) > target:
+        return mid, np.nan, np.nan
+    for _ in range(40):
+        middle = 0.5 * (lo + hi)
+        lo, hi = (middle, hi) if level(np.exp(middle)) > target else (lo, middle)
+    _, noise = small_signal(np.asarray([f_noise]), p, d)
+    return mid, float(np.exp(0.5 * (lo + hi))), float(noise[0])
+
+
+def scaled(w, W):
+    """The per-width values `w` of a BiasModel for a device of width W, as the small-signal model's dict."""
+    p = {key: W * w[key] for key in ("gm", "gds", "cgs", "cgd", "cdd", "cgg", "sth")}
+    p["gamma"] = w["gamma"]
+    return p
+
+
+def size_refined_at(bm, L, g, *, fc=FC, noise=NOISE, cs=CS, fo=FO):
+    """The amplifier of Example 5.8 sized with the circuit's two-node model in place of (5.23) to (5.25): at the
+    inversion level g the width W and the feedback capacitor CF are found so that the model's -3 dB bandwidth is `fc`
+    and its input noise at fc is `noise`; the buffer's capacitance is CB = C1 - Cdd with C1 = (CF + Cgd)/fo, as in
+    the book (the fan-out CFtot/C1 is its assumption). The bias is the circuit's own, VDS = VGS. Returns a dict
+    like `size` for one inversion level, or None where it is not reachable (the device is too slow, or the
+    solution does not exist)."""
+    w = bm.at_gm_id(g)
+    if w is None:
+        return None
+    wc = 2 * np.pi * fc
+    wt = w["gm"] / w["cgg"]
+    if fo * wt / wc <= 1:
+        return None
+    r = 1 / (fo * wt / wc - 1)                                   # the book's guess: (5.32) and (5.25)
+    csf = noise ** 2 / (bm.kt4 * w["gamma"] * wc) / ((1 + r) * fo)
+    x0 = np.log([r * csf / w["cgg"], max(csf - cs, 1e-15)])
+
+    def parts(x):
+        W, cf = np.exp(x)
+        p = scaled(w, W)
+        cb = (cf + p["cgd"]) / fo - p["cdd"]
+        return W, cf, p, cb
+
+    def residual(x):
+        W, cf, p, cb = parts(x)
+        _, f_c, n_c = model_response(p, cf, cb, cs=cs, f_noise=fc)
+        return [np.log(f_c / fc), np.log(n_c / noise)]
+
+    from scipy.optimize import root
+    try:
+        with np.errstate(all="ignore"):
+            sol = root(residual, x0, method="hybr", options={"xtol": 1e-9})
+    except (ValueError, FloatingPointError):
+        return None
+    if not sol.success or not np.all(np.isfinite(sol.x)) or np.max(np.abs(residual(sol.x))) > 1e-4:
+        return None
+    W, cf, p, cb = parts(sol.x)
+    mid, f_c, n_c = model_response(p, cf, cb, cs=cs, f_noise=fc)
+    ID = W * w["id"]
+    d = dict(gm_id=float(g), L=L, fT=p["gm"] / p["cgg"] / (2 * np.pi), gamma=w["gamma"], ratio=p["cgg"] / (cs + cf), cs_cf=cs + cf, cgg=p["cgg"],
+             gm=p["gm"], gds=p["gds"], cgs=p["cgs"], sth=p["sth"], ID=ID, JD=w["id"], W=W, cgd=p["cgd"], cdd=p["cdd"], cf=cf,
+             c1=(cf + p["cgd"]) / fo, cb=cb, buffer_fo=cf / cb if cb > 0 else np.nan, area=W * L, vgs=w["vgs"], vds=w["vgs"],
+             fc=fc, noise=noise, cs=cs, fo=fo, model_fc=f_c, model_noise=n_c, model_mid=mid, p=p)
+    return d
+
+
+def size_refined(curves, L, gm_id=GM_ID, **kw):
+    """`size_refined_at` over a sweep of inversion levels: a list of designs (None where there is none)."""
+    bm = bias_model(curves)
+    return [size_refined_at(bm, L, float(g), **kw) for g in gm_id]
+
+
+def feasible_design(d, fo_max=FO_BUFFER_MAX):
+    """A refined design can be built: CF > 0 and the buffer's CB > 0 with a fan-out CF/CB of at most fo_max."""
+    return d is not None and d["cf"] > 0 and d["cb"] > 0 and d["buffer_fo"] <= fo_max
+
+
+def least_current_design(curves, L, **kw):
+    """The refined design of the least drain current among the buildable inversion levels of the book's sweep
+    (None if there is none), with the list of all of them."""
+    designs = size_refined(curves, L, **kw)
+    good = [d for d in designs if feasible_design(d)]
+    if not good:
+        return None, designs
+    return min(good, key=lambda d: d["ID"]), designs
+
+
+def refined_problems(d, fo_max=FO_BUFFER_MAX):
+    """What keeps a refined design from being built, as short texts."""
+    if d is None:
+        return ["no inversion level meets the specification with a buildable buffer (CF > 0, CB > 0, CF/CB at most 5)"]
+    out = []
+    if d["cf"] <= 0:
+        out.append("CF < 0")
+    if d["cb"] <= 0:
+        out.append("CB < 0")
+    elif d["buffer_fo"] > fo_max:
+        out.append(f"buffer FO = CF/CB = {d['buffer_fo']:.1f} > {fo_max:g}")
+    return out
 
 
 def corner_predictions(curves_by_corner, d, nominal):
-    """What the book's formulas give for the sized amplifier `d` at every corner of `curves_by_corner`
+    """What the exact small-signal model gives for the sized amplifier `d` at every corner of `curves_by_corner`
     ({(corner, temperature): bias_curves}) at the design's constant current: the operating point (gm,
-    capacitances and gamma from that corner's table), the bandwidth (5.23), the noise (5.24) at fc, and the
-    ratio of each to the `nominal` corner's."""
+    capacitances and gamma from that corner's table), the bandwidth fc and the noise at fc of the two-node model
+    (and, for the comparison with the book's closed forms, (5.23) and (5.24)), and the ratio of each to
+    the `nominal` corner's."""
     pred = {}
     for key, curves in curves_by_corner.items():
         p = bias_point(curves, d["W"], d["ID"])
-        pred[key] = dict(p=p, gm=p["gm"], fc=book_bandwidth(p, d), noise=float(book_noise(p, FC, d)))
+        _, f_c, n_c = model_response(p, d["cf"], d["cb"], cs=d["cs"], f_noise=FC)
+        pred[key] = dict(p=p, gm=p["gm"], fc=f_c, noise=n_c, book_fc=book_bandwidth(p, d), book_noise=float(book_noise(p, FC, d)))
     ref = pred[nominal]
     for value in pred.values():
         for quantity in ("gm", "fc", "noise"):
@@ -255,26 +423,25 @@ def corner_predictions(curves_by_corner, d, nominal):
     return pred
 
 
-def predistorted_design(mos, L, curves_by_corner, nominal, *, fc=FC, noise=NOISE, cs=CS, fo=FO, with_noise_margin,
-                        passes=4):
+def predistorted_design(L, curves_by_corner, nominal, *, fc=FC, noise=NOISE, cs=CS, fo=FO, with_noise_margin, passes=5):
     """Section 5.6.3, the book's second flow: size at the nominal corner for pre-distorted targets. The bandwidth
     target rises by the largest bandwidth loss over the corners (the book: gm falls by 30 % at slow/hot, so
     1/0.7 = 1.4); the noise target is the same noise at the raised bandwidth (the book), or, with
-    `with_noise_margin`, lowered by the largest noise increase over the corners as well. The losses depend on the
-    design, so the sizing is repeated `passes` times. Returns the design, the history of every pass and
-    the predictions of the last."""
+    `with_noise_margin`, lowered by the largest noise increase over the corners as well. The sizing is the
+    refined one (`least_current_design`) at the nominal tables and the losses are those of the two-node model at
+    every corner's tables for the design's constant current, which depend on the design, so the sizing is
+    repeated `passes` times. Returns the design, the history of every pass and the predictions of the last."""
     bandwidth_loss, noise_gain, history = 1.0, 1.0, []
     for _ in range(passes):
         fc_nom = fc / bandwidth_loss
         noise_nom = noise * (fc_nom / fc) / noise_gain if with_noise_margin else noise
-        d, g_opt = design_near_optimum(mos, L, fc=fc_nom, noise=noise_nom, cs=cs, fo=fo)
+        d, _ = least_current_design(curves_by_corner[nominal], L, fc=fc_nom, noise=noise_nom, cs=cs, fo=fo)
         if d is None:
             return None, history, None
         pred = corner_predictions(curves_by_corner, d, nominal)
         bandwidth_loss = min(v["fc_ratio"] for v in pred.values())
         noise_gain = max(v["noise_ratio"] for v in pred.values())
-        history.append(dict(fc_nom=fc_nom, noise_nom=noise_nom, gm_id=d["gm_id"], gm_id_optimum=g_opt, ID=d["ID"],
-                            bandwidth_loss=bandwidth_loss, noise_gain=noise_gain))
+        history.append(dict(fc_nom=fc_nom, noise_nom=noise_nom, gm_id=d["gm_id"], ID=d["ID"], bandwidth_loss=bandwidth_loss, noise_gain=noise_gain))
     return d, history, pred
 
 

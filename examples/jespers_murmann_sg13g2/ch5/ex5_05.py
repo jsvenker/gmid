@@ -6,6 +6,9 @@ that of Example 5.4. With ID2/ID1 = 11 (65 nm): W1 = 163.1 um, W2 = 256.4 um, R1
 VG1 = 1.278 V, VGS2 = 0.678 V, VDS2 = 0.515 V, fcin = 7.02 GHz, fT1 = 24.57 GHz, fT2 = 73.4 GHz (Table 5.10); SPICE: ID1 = 1.53 mA,
 ID2 = 16.8 mA, (gm/ID)1 = 14.27, (gm/ID)2 = 7.34, Av = 6.96, NF = 2.14 dB at 1 GHz and 2.21 dB at 2.4 GHz, IIP2 = 37.7 dBm (Table 5.11),
 P1dB = -8.7 dBm, second harmonic -90.8 dBm next to -23.1 dBm of fundamental for an input of -30 dBm (Figure 5.26).
+
+Here (gm/ID)2 and ID2/ID1 are chosen with the exact small-signal analysis of the circuit (`_lna.ac_solve`, built from the lookups):
+along the HD2 null, the pair with the least supply current whose noise figure at 2.4 GHz is NF_DESIGN.
 """
 
 import numpy as np
@@ -17,7 +20,9 @@ L = 0.13e-6  # the shortest LV channel, in place of the book's 80 nm
 VDD, RS = lna.VDD, lna.RS
 VR1 = 0.3
 NF_SPEC, F_APP = 2.4, 2.4e9
-RATIO = 11.0  # ID2/ID1: the book's compromise between noise and bandwidth
+NF_DESIGN = 2.2  # dB at 2.4 GHz that the sizing aims at, from the exact analysis (the book's own SPICE run gives 2.21 dB)
+BOOK_RATIO = 11.0  # ID2/ID1 of the book's design: its compromise between noise and bandwidth
+BEFORE = dict(g2=7.5, ratio=BOOK_RATIO)  # the sizing of the first version of this section: the book's ratio, (gm/ID)2 at the lowest NF of ngspice for it
 HEADROOM_MIN = 0.05  # V that M1's drain keeps above VDsat1 (a margin chosen here; the book only asks for VDS1 > VDsat1)
 F_HD, PIN_REF, RREF = 1e8, -30.0, 500.0  # the distortion tone; the book's reference input; the resistance behind its dBm axis
 POLY_RSQ = 7.0  # ohm per square of the PDK's silicided gate poly
@@ -32,6 +37,11 @@ BOOK_SPICE = dict(id1=1.53, id2=16.8, gm_id1=14.27, gm_id2=7.34, av=6.96, nf_1g=
 
 def tag_of(label):
     return "".join(c if c.isascii() and c.isalnum() else "_" for c in label)[:36]
+
+
+def pct(predicted, simulated):
+    """The size of the difference of a simulated value from the prediction, in percent."""
+    return abs(100 * (simulated / predicted - 1))
 
 
 def design(mos1, mos2, g2, L, itot=None, ratio=None, vr1=VR1):
@@ -75,37 +85,50 @@ def main():
     g_axis = np.arange(5.0, 14.001, 0.25)
     null_axis = lna.hd2_null(std, g_axis, L)
     ok = np.isfinite(null_axis[:, 0])
-    op_axis = lna.size(std, lna.cs_stage(std, g_axis[ok], L, null_axis[ok, 0]), L, VR1)
+    g_ok = g_axis[ok]
+    op_axis = lna.size(std, lna.cs_stage(std, g_ok, L, null_axis[ok, 0]), L, VR1)
     head_axis = op_axis["vds1"] - op_axis["vdsat1"]
     g_table = np.array([6.0, 6.5, 7.0, 7.5, 8.0, 9.0, 10.0])
     null_tab = lna.hd2_null(std, g_table, L)
     op_tab = lna.size(std, lna.cs_stage(std, g_table, L, null_tab[:, 0]), L, VR1)
     a1_check = float(np.max(np.abs(op_tab["a2"] / null_tab[:, 2] - 1)))
 
-    # ---- noise figure against ID2/ID1: the book's formula, and ngspice at 2.4 GHz ----------------------------------------
+    # ---- ID2/ID1 for NF = NF_DESIGN at 2.4 GHz from the exact analysis, at every (gm/ID)2 of the null -------------------------
+    ratio_nf = lna.ratio_for_nf_at(op_axis, NF_DESIGN, F_APP)
+    itot_axis = op_axis["id1"] * (1 + ratio_nf)
+    eligible_axis = np.isfinite(head_axis) & (head_axis >= HEADROOM_MIN) & np.isfinite(itot_axis)
+    k_best = int(np.nanargmin(np.where(eligible_axis, itot_axis, np.nan)))
+    k_free = int(np.nanargmin(np.where(np.isfinite(itot_axis), itot_axis, np.nan)))  # the same without the headroom condition
+    g2, ratio2 = float(g_ok[k_best]), float(ratio_nf[k_best])
+    g_reach = float(g_ok[np.isfinite(ratio_nf)][-1])  # the highest (gm/ID)2 at which some ID2/ID1 reaches NF_DESIGN
+
+    d, null = design(std, std, g2, L, ratio=ratio2)
+    itot = d["itot"]
+    d_before, _ = design(std, std, BEFORE["g2"], L, ratio=BEFORE["ratio"])
+
+    # the noise figure against ID2/ID1 for some (gm/ID)2 along the null: the book's formula, the exact analysis at low frequency and at 2.4 GHz
     ratio_axis = np.linspace(1, 20, 191)
-    g_curves = [6.5, 7.0, 7.5, 8.0, 9.0, 10.0]
-    nf_curves = {}
-    for g in g_curves:
-        dg, _ = design(std, std, g, L, ratio=1.0)
-        nf_curves[g] = lna.noise_factor({k: np.atleast_1d(v) for k, v in dg.op.items()}, ratio_axis)["NF"]
-    g_scan = np.arange(6.0, 10.01, 0.5)
-    ratio_scan = np.array([3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 11.0, 12.0, 14.0, 16.0, 20.0])
+    g_curves = np.array([6.5, 7.0, 7.5, 8.0, 9.0, 10.0])
+    op_curves = lna.size(std, lna.cs_stage(std, g_curves, L, lna.hd2_null(std, g_curves, L)[:, 0]), L, VR1)
+    columns = {k: v[:, None] for k, v in op_curves.items()}
+    p_curves = lna.ac_parameters(columns, ratio_axis[None, :])
+    nf_book_curves = lna.noise_factor(columns, ratio_axis[None, :])["NF"]
+    nf_lf_curves = lna.ac_solve(p_curves, [lna.LF], flicker=False)["NF"][..., 0]
+    nf_24_curves = lna.ac_solve(p_curves, [F_APP])["NF"][..., 0]
+    head_curves = op_curves["vds1"] - op_curves["vdsat1"]
+
+    # ngspice on a grid of the same plane, to check the exact analysis at 2.4 GHz (12 points per decade: a check, not a basis of the choice)
+    g_scan = np.unique(np.append(np.arange(6.0, 10.01, 0.5), g2))
+    ratio_scan = np.unique(np.round(np.append([3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 11.0, 12.0, 14.0, 16.0, 20.0], ratio2), 3))
     null_scan = lna.hd2_null(std, g_scan, L)
     op_scan = lna.size(std, lna.cs_stage(std, g_scan, L, null_scan[:, 0]), L, VR1)
     nf_scan = lna.scan(std, std, op_scan, ratio_scan, L, "drop", "ex5_05_scan", freqs=(F_APP,))[:, :, 0]
+    nf_scan_ex = lna.ac_solve(lna.ac_parameters({k: v[:, None] for k, v in op_scan.items()}, ratio_scan[None, :]), [F_APP])["NF"][..., 0]
     head_scan = op_scan["vds1"] - op_scan["vdsat1"]
-    eligible = np.isfinite(head_scan) & (head_scan >= HEADROOM_MIN)
-    j_ref = int(np.argmin(abs(ratio_scan - RATIO)))
-    k_best = int(np.nanargmin(np.where(eligible, nf_scan[:, j_ref], np.nan)))
-    g2 = float(g_scan[k_best])
-    k_free = int(np.nanargmin(nf_scan[:, j_ref]))  # the same without the headroom condition
-
-    # ---- the design ---------------------------------------------------------------------------------------------------------
-    d, null = design(std, std, g2, L, ratio=RATIO)
-    itot = d["itot"]
-    j_min = int(np.nanargmin(nf_scan[k_best]))  # ID2/ID1 of the lowest NF at 2.4 GHz for the chosen (gm/ID)2
-    nf_vs_ratio = float(np.interp(NF_SPEC, nf_scan[k_best, :j_min + 1][::-1], ratio_scan[:j_min + 1][::-1]))  # ID2/ID1 at which 2.4 GHz meets the spec
+    eligible_scan = np.isfinite(head_scan) & (head_scan >= HEADROOM_MIN)
+    usable = eligible_scan[:, None] & np.isfinite(nf_scan) & np.isfinite(nf_scan_ex)
+    scan_diff = np.where(usable, np.abs(nf_scan / nf_scan_ex - 1), 0.0)
+    k_worst, j_worst = np.unravel_index(int(np.argmax(scan_diff)), scan_diff.shape)
 
     # ---- every device combination the circuit could use, at the same supply current ------------------------------------------
     combos = {
@@ -122,6 +145,7 @@ def main():
     cand = {}
     for label, (m1, m2, pol, cell) in combos.items():
         cand[label] = evaluate(label, m1, m2, pol, cell, g2, itot, PINS if label == base else PINS_CAND, breakdown=label == base)
+    before = evaluate("sizing of the first version", std, std, "n", None, BEFORE["g2"], d_before["itot"], PINS)
     hv = {}
     for name in ("sg13_hv_nmos", "sg13_hv_pmos"):
         mos = tech.device(name)
@@ -133,19 +157,34 @@ def main():
     main_run = cand[base]
     tb, sim, sweep, sm = main_run["tb"], main_run["small"], main_run["sweep"], main_run["sm"]
     ops = sim["sim"]
-    ac_f = sim["f"]
+    f_ac, fn = sim["f"], sim["fn"]  # ngspice steps the decades of its AC and noise analyses slightly differently (up to 0.5 % apart)
+    noise_keys = ("F", "NF", "F3", "F4", "F12", "f3", "f4", "f12")
     i_min = int(np.argmin(sim["NF"]))
-    at = lambda key: lna.at_frequency(sim["fn"], sim[key], sim["fn"][i_min])
+    f_min = fn[i_min]
+    ex, ex_ac = d.ac(fn), d.ac(f_ac)  # the exact analysis at the frequencies of the noise and of the AC analysis
+    at_sim = lambda key, f0: lna.at_frequency(fn if key in noise_keys else f_ac, sim[key], f0)
+    at_ex = lambda key, f0: lna.at_frequency(fn if key in noise_keys else f_ac, (ex if key in noise_keys else ex_ac)[key], f0)
     fs11, s11_sp = lna.sp_s11(tb, "ex5_05_sp")
-    abs(sim["vod"])
-    av1, av2 = abs(sim["d1"][0] / sim["vin"][0]), abs(sim["d2"][0] / sim["vin"][0])
-    f3db = lambda y: lna.crossing(ac_f, np.abs(y) / abs(y[0]), 10 ** (-3 / 20), rising=False)
-    f_in, f_d1, f_d2, f_vod = (f3db(y) for y in (sim["vin"], sim["d1"] / sim["vin"], sim["d2"] / sim["vin"], sim["vod"]))
-    zin = RS * (1 + sim["s11"]) / (1 - sim["s11"])
-    cin_sim = lna.at_frequency(ac_f, (1 / zin).imag / (2 * np.pi * ac_f), 1e8)  # capacitance the source sees at the input, from S11
+    av1 = lna.at_frequency(f_ac, np.abs(sim["d1"] / sim["vin"]), f_min)
+    av2 = lna.at_frequency(f_ac, np.abs(sim["d2"] / sim["vin"]), f_min)
+    f3db = lambda y: lna.crossing(f_ac, np.abs(y) / abs(y[0]), 10 ** (-3 / 20), rising=False)
+    f_d1, f_d2 = f3db(sim["d1"] / sim["vin"]), f3db(sim["d2"] / sim["vin"])
+    f_in, f_od = sim["f3_in"], sim["f3_od"]
+    f_in_ex, f_od_ex = lna.cutoff_frequency(f_ac, ex_ac["vin_vs"]), lna.cutoff_frequency(f_ac, ex_ac["vod_vs"])
+    cin_sim, cin_ex = at_sim("cin", 1e8), at_ex("cin", 1e8)  # the capacitance the source sees at the input, from S11
+    ex_nf_min = float(np.min(ex["NF"]))
+    # the capacitance the source sees: the book's estimate and the two terms it leaves out
+    a1_ex, a2_ex = abs(ex_ac["a1"][0]), abs(ex_ac["a2"][0])
     cin_book = d["css1"] + d["cgg2"]
     cin_miller = cin_book + d["cgd2"] * d["a2"]
-    f_cin_sim = 1 / (2 * np.pi * (RS / 2) * cin_sim)
+    c_miller = d["cgd2"] * a2_ex  # Cgd2 multiplied by the gain of M2
+    c_reflected = d["gds1"] * a1_ex / (1 / d["r1"] + d["gds1"]) * d["cdd1"]  # the drain node of M1 seen through gds1 and the in-phase gain
+    cin_terms = cin_book + c_miller + c_reflected
+    # what the tables lack (transcapacitances of the drain and source charges), taken from the operating point of the simulator
+    ex_tc = d.ac(f_ac, **lna.psp_transcapacitances(tb, "ex5_05_tc"))
+    tc_effect = 100 * max(abs(lna.at_frequency(f_ac, ex_tc["cin"], 1e8) / cin_ex - 1), abs(lna.cutoff_frequency(f_ac, ex_tc["vin_vs"]) / f_in_ex - 1),
+                          abs(lna.at_frequency(f_ac, ex_tc["NF"], 1e9) / at_ex("NF", 1e9) - 1), abs(lna.at_frequency(f_ac, ex_tc["NF"], F_APP) / at_ex("NF", F_APP) - 1))
+    nf_before_ex = lna.at_frequency(fn, d_before.ac(fn)["NF"], F_APP)
 
     # ---- distortion of the sized design: M2 alone, M1 linearized, the load resistor around the null --------------------------------
     p_fund, p_second = lna.dbm(sweep["h1"], RREF), lna.dbm(sweep["h2"], RREF)
@@ -174,11 +213,10 @@ def main():
             raise r
     hd2_stage = np.array([20 * np.log10(r["h"][2] / r["h"][1]) for r in runs[:len(kappa)]])
     hd2_full = np.array([20 * np.log10(r["vod"][2] / r["vod"][1]) for r in runs[len(kappa):]])
-    int(np.argmin(hd2_full))
     # the same measurement with the tight tolerances of the standard model (the RF cells do not run with them)
     tight = lna.transient_harmonics(tb, "ex5_05_tight", PIN_REF, f0=F_HD, options=".options reltol=1e-6 abstol=1e-12 vntol=1e-9 trtol=1")
     hd2_tight = 20 * np.log10(tight["vod"][2] / tight["vod"][1])
-    leak = lna.lf_noise(d["gm1"], d["gmb1"], d["gds1"], d["gam1"], d["gm2"], d["gds2"], d["gam2"], d["r1"], d["r2"], d["rb"])["leak"]
+    leak = d["leak"]
 
     # ---- the layout of the standard device: gate resistance that the model does not have --------------------------------------
     w21 = d["w2"] / d["w1"]  # Rg of M1 is that of M2 times W2/W1 for the same layout
@@ -188,7 +226,7 @@ def main():
                     lna.gate_resistance(rfn, dd["w2"], L, dd["vgs2"], dd["vds2"], f"ex5_05_zg2_{int(cell * 1e6)}", cell=cell)) for cell, dd in rf_cells.items()}
     rg_cases = [("standard, PDK model (no gate resistance)", {})]
     rg_cases += [("standard, poly of the fingers", {"1": rg_poly["1"], "2": rg_poly["2"]})]
-    rg_cases += [(f"standard, {r:g} Ω at M2", {"1": r * w21, "2": r}) for r in (1.0, 2.0, 5.0, 10.0, 20.0)]
+    rg_cases += [(f"standard, {r:g} Ω at M2", {"1": r * w21, "2": r}) for r in (0.5, 1.0, 2.0, 5.0, 10.0)]
     rg_runs = lna.run_parallel([(lambda k=k, r=r: lna.small_signal(d.testbench("drop", gate_r=r), f"ex5_05_rg{k}", breakdown=False)) for k, (_, r) in enumerate(rg_cases)])
     for r in rg_runs:
         if isinstance(r, Exception):
@@ -211,10 +249,16 @@ def main():
         NF ≤ {NF_SPEC:g} dB up to 2.4 GHz. The channels shrink to 80 nm for bandwidth and VR1 = {VR1:g} V leaves the drain of M1 room to swing. VR2, and with
         it VDS2, is no longer free: it is the load drop that nulls HD2 of M2 (the conditions (5.19) and (5.20) of Example 4.5). Because VR1 ≠ VR2 now, the
         circuit of Figure 5.24 couples the outputs through capacitors to buffers and uses a replica of the common-gate stage to keep the differential output
-        at zero DC. Everything else follows Example 5.4. The book's 65 nm design at ID2/ID1 = {RATIO:g} has VDS2 = {BOOK['vds2']:g} V, VGS2 = {BOOK['vgs2']:g} V and VG1 = {BOOK['vg1']:g} V, R2 = {BOOK['r2']:g} Ω,
+        at zero DC. Everything else follows Example 5.4. The book's 65 nm design at ID2/ID1 = {BOOK_RATIO:g} has VDS2 = {BOOK['vds2']:g} V, VGS2 = {BOOK['vgs2']:g} V and VG1 = {BOOK['vg1']:g} V, R2 = {BOOK['r2']:g} Ω,
         RB = {BOOK['rb']:g} Ω, R1 = {BOOK['r1']:g} Ω, fcin = {BOOK['fcin']:g} GHz, W2 = {BOOK['w2']:g} µm and W1 = {BOOK['w1']:g} µm (Table 5.10). SPICE gives
         NF = {BOOK_SPICE['nf_1g']:g} dB at 1 GHz and {BOOK_SPICE['nf_24']:g} dB at 2.4 GHz, IIP2 = {BOOK_SPICE['iip2']:g} dBm (Table 5.11), P1dB = {BOOK_SPICE['p1db']:g} dBm, and for an input of
         -30 dBm at 100 MHz a second harmonic of {BOOK_SPICE['second_out']:g} dBm next to a fundamental of {BOOK_SPICE['fund_out']:g} dBm (Figure 5.26).
+    """)
+    rep.text(f"""
+        What differs here: as in Example 5.4 the noise figure, the input match and the input-node cutoff are predicted by the exact small-signal analysis of the circuit, built from the lookups, and the design
+        is chosen with it. The book fixes ID2/ID1 = {BOOK_RATIO:g} and takes (gm/ID)2 where the noise at that ratio is lowest. Here the pair (gm/ID)2, ID2/ID1 is the one on the HD2 null with the least supply current for which the
+        exact analysis gives NF = {NF_DESIGN:g} dB at 2.4 GHz (the book's own SPICE run gives {BOOK_SPICE['nf_24']:g} dB) and M1 keeps {HEADROOM_MIN * 1e3:.0f} mV above its VDsat1. The first version of this section used the book's
+        ratio; its design is the 'before' in the table of the Design part.
     """)
 
     # ---- device choice --------------------------------------------------------------------------------------------------------
@@ -224,7 +268,7 @@ def main():
         dd, s = c["design"], c["sm"]
         rows[label] = {
             "W1 (µm)": dd["w1"] * 1e6, "W2 (µm)": dd["w2"] * 1e6, "VDS2 (V)": dd["vds2"], "VDS1 - VDsat1 (V)": dd["headroom"],
-            "NF 2.4 GHz (dB)": s["nf_app"], "f at 2.4 dB (GHz)": s["hi"] / 1e9, "HD2 as sized (dBc)": c["hd2"],
+            "NF 2.4 GHz lookups (dB)": float(dd.ac([F_APP])["NF"][0]), "NF 2.4 GHz (dB)": s["nf_app"], "f at 2.4 dB (GHz)": s["hi"] / 1e9, "HD2 as sized (dBc)": c["hd2"],
             "R2 at the HD2 minimum (x nominal)": c["k0"], "HD2 at the minimum (dBc)": c["floor"] if c["floor"] >= FLOOR_LIMIT else f"< {FLOOR_LIMIT:g}",
             "P1dB (dBm)": c["p1db"], "IIP2 (dBm)": c["iip2"],
         }
@@ -246,31 +290,34 @@ def main():
     rep.candidates(
         rows, winner,
         caption=f"Every device combination the circuit can use, each at (gm/ID)2 = {g2:g} S/A, at the HD2 null of its own M2, with VR1 = {VR1:g} V, L = {eng(L, 'm')} "
-                f"(HV: shortest channel) and the supply current {eng(itot, 'A')} of the chosen design (ID2/ID1 = {RATIO:g} for the standard nMOS). Noise and distortion are from ngspice at "
-                f"100 MHz (HD2 for -30 dBm into 50 Ω; the dBm axes refer vod to {RREF:g} Ω). The last HD2 columns come from scaling R2: the factor at which HD2 is lowest "
-                f"and the HD2 there, from a parabola through the amplitude squared. RF devices are m cells of the tables' 40 µm (20 fingers) or of 10 µm, standard ones one device "
-                f"with fingers of about 2 µm.",
+                f"(HV: shortest channel) and the supply current {eng(itot, 'A')} of the chosen design (ID2/ID1 = {d.ratio:.2f} for the standard nMOS). 'NF 2.4 GHz lookups' is the exact analysis; "
+                f"the other noise and distortion columns are from ngspice at 100 MHz (HD2 for -30 dBm into 50 Ω; the dBm axes refer vod to {RREF:g} Ω). The last HD2 columns come from scaling R2: "
+                f"the factor at which HD2 is lowest and the HD2 there, from a parabola through the amplitude squared. RF devices are m cells of the tables' 40 µm (20 fingers) or of 10 µm, "
+                f"standard ones one device with fingers of about 2 µm.",
     )
-    nmos_ok = [label for label in cand if "pmos" not in label and cand[label]["sm"]["nf_app"] <= NF_SPEC]
-    spread = lambda key: (min(cand[label][key] for label in nmos_ok), max(cand[label][key] for label in nmos_ok))
     c_std, c_rf10, c_rf40 = cand[base], cand["sg13_lv_rf_nmos, cells of 10 µm (M1 and M2)"], cand["sg13_lv_rf_nmos, cells of 40 µm (M1 and M2)"]
     c_mix = cand["M1 sg13_lv_nmos, M2 sg13_lv_rf_nmos (40 µm)"]
     c_pmos = cand["sg13_lv_pmos (M1 and M2)"]
-    assert winner == base and c_rf40["sm"]["nf_app"] > NF_SPEC and c_pmos["sm"]["nf_app"] > NF_SPEC and c_rf10["sm"]["nf_app"] <= NF_SPEC  # what the text says
-    floors = [max(cand[label]["floor"], FLOOR_LIMIT) for label in nmos_ok]
+    assert winner == base  # what the text says
+    meets = lambda c: "meets" if c["sm"]["nf_app"] <= NF_SPEC else "misses"
+    nmos_all = [label for label in cand if "pmos" not in label]
+    spread = lambda key: (min(cand[label][key] for label in nmos_all), max(cand[label][key] for label in nmos_all))
+    floors = [max(cand[label]["floor"], FLOOR_LIMIT) for label in nmos_all]
     rep.text(f"""
         HD2 does not separate the devices: every one has a null at this inversion level, and the sizing places its bias there. The constraint that remains, NF at 2.4 GHz, does.
-        The standard nMOS reaches {c_std['sm']['nf_app']:.2f} dB and keeps NF ≤ {NF_SPEC:g} dB up to {c_std['sm']['hi'] / 1e9:.2f} GHz. The RF nMOS in cells of 40 µm gets {c_rf40['sm']['nf_app']:.2f} dB and misses
-        the specification (its model carries the layout's capacitances and the resistances of gate and substrate); cells of 10 µm pass with {c_rf10['sm']['nf_app']:.2f} dB. As in Example 5.4, M2
+        The standard nMOS reaches {c_std['sm']['nf_app']:.2f} dB and keeps NF ≤ {NF_SPEC:g} dB up to {c_std['sm']['hi'] / 1e9:.2f} GHz. The RF nMOS in cells of 40 µm gets {c_rf40['sm']['nf_app']:.2f} dB and {meets(c_rf40)}
+        the specification (its model carries the layout's capacitances and the resistances of gate and substrate; the exact analysis from its tables, which hold only the capacitances, gives
+        {rows['sg13_lv_rf_nmos, cells of 40 µm (M1 and M2)']['NF 2.4 GHz lookups (dB)']:.2f} dB); cells of 10 µm give {c_rf10['sm']['nf_app']:.2f} dB, which {meets(c_rf10)} it. As in Example 5.4, M2
         decides: an RF M2 with a standard M1 gives {c_mix['sm']['nf_app']:.2f} dB. The p-channel devices miss by far ({c_pmos['sm']['nf_app']:.2f} dB for the standard one, whose M2 needs
         {c_pmos['design']['w2'] / c_std['design']['w2']:.1f} times the width for the same current), and the 3.3 V devices have no usable M1 at 1.2 V (last rows).
     """)
     rep.text(f"""
-        Among the n-channel variants that meet the specification, HD2 as sized lies within {spread('hd2')[1] - spread('hd2')[0]:.1f} dB, and the cause is the bias and not the device. The R2 that gives the lowest HD2
+        Among the n-channel variants HD2 as sized lies within {spread('hd2')[1] - spread('hd2')[0]:.1f} dB, and the cause is the bias and not the device. The R2 that gives the lowest HD2
         sits at {spread('k0')[0]:.3f} to {spread('k0')[1]:.3f} of the nominal value, and the RF cells of 10 µm draw {abs(c_rf10['sim_id2'] / c_std['sim_id2'] - 1) * 100:.1f} % less current at the same gate voltage, which puts
         VDS2 {abs(c_rf10['sim_vds2'] - c_std['sim_vds2']) * 1e3:.0f} mV off the standard device's. At the best R2 the second harmonic reaches {max(floors):.0f} dBc or lower, but R2 1 % away from the optimum already gives
         {spread('hd2_off')[0]:.0f} to {spread('hd2_off')[1]:.0f} dBc for every one of them. What a design can count on is set by the tolerance of the resistor, not by the device, so the noise figure decides: the
-        standard nMOS has the lowest NF at 2.4 GHz, {NF_SPEC - c_std['sm']['nf_app']:.2f} dB under the limit, and the widest band. It is the device of M1 and M2.
+        standard nMOS has the lowest NF at 2.4 GHz, {NF_SPEC - c_std['sm']['nf_app']:.2f} dB under the limit, and the widest band. It is the device of M1 and M2. Sizing the circuit with the exact analysis
+        lowers the supply current from {d_before['itot'] * 1e3:.1f} to {itot * 1e3:.1f} mA and does not change this choice.
     """)
     rep.table(
         ["Gate resistance of the layout", "Rg of M1 (Ω)", "Rg of M2 (Ω)", "NF 1 GHz (dB)", "NF 2.4 GHz (dB)", "f at 2.4 dB (GHz)", "S11 at 2.4 GHz (dB)"], rg_rows,
@@ -279,8 +326,9 @@ def main():
     )
     rep.text(f"""
         The standard device only counts as the winner if its layout straps the gates: the model has no gate resistance, and the poly of the fingers alone gives {rg_poly['2']:.3f} Ω at M2. NF at 2.4 GHz stays
-        within {NF_SPEC:g} dB up to {rg_limit:.1f} Ω at M2 ({rg_limit * w21:.1f} Ω at M1); the RF cells of 40 µm come with {rg_re[40e-6][1]:.1f} Ω at M2 and those of 10 µm with {rg_re[10e-6][1]:.1f} Ω. Layout assumed: the `nmos` PCell, one
-        multi-finger device per transistor with fingers of about 2 µm, its gates contacted and strapped to less than {np.floor(rg_limit):.0f} Ω at M2. Example 5.4 treats the same assumption.
+        within {NF_SPEC:g} dB up to {rg_limit:.1f} Ω at M2 ({rg_limit * w21:.1f} Ω at M1); the RF cells of 40 µm come with {rg_re[40e-6][1]:.1f} Ω at M2 and those of 10 µm with {rg_re[10e-6][1]:.1f} Ω. With the margin of
+        {NF_SPEC - c_std['sm']['nf_app']:.2f} dB that the exact analysis leaves (the first version had {NF_SPEC - before['sm']['nf_app']:.2f} dB), this is the tighter condition. Layout assumed: the `nmos` PCell, one
+        multi-finger device per transistor with fingers of about 2 µm, its gates contacted and strapped to less than {np.floor(rg_limit * 10) / 10:g} Ω at M2. Example 5.4 treats the same assumption.
     """)
 
     # ---- design ---------------------------------------------------------------------------------------------------------------
@@ -299,21 +347,21 @@ def main():
     ], caption=f"The sizing of Example 5.4 along the HD2 null of {std.name} (L = {eng(L, 'm')}, VR1 = {VR1:g} V): the null fixes VDS2 for each (gm/ID)2.")
 
     fig, axes = figure(1, 2, size=(8.4, 3.6))
-    axes[0].plot(g_axis[ok], null_axis[ok, 0], label="VDS2")
-    axes[0].plot(g_axis[ok], null_axis[ok, 1], label="VGS2")
+    axes[0].plot(g_ok, null_axis[ok, 0], label="VDS2")
+    axes[0].plot(g_ok, null_axis[ok, 1], label="VGS2")
     axes[0].set_xlabel("(gm/ID)2 (S/A)")
     axes[0].set_ylabel("Voltage at the HD2 null (V)")
     axes[0].legend()
     axes[0].set_title("(a)", loc="left")
     ax2 = axes[1]
-    ax2.plot(g_axis[ok], head_axis * 1e3, color="C2", label="VDS1 - VDsat1")
+    ax2.plot(g_ok, head_axis * 1e3, color="C2", label="VDS1 - VDsat1")
     ax2.axhline(HEADROOM_MIN * 1e3, color="k", linestyle="--", linewidth=0.9)
     ax2.axvline(g2, color="gray", linestyle="-.", linewidth=0.9)
     ax2.set_xlabel("(gm/ID)2 (S/A)")
     ax2.set_ylabel("Headroom of M1 (mV)")
     ax2.set_ylim(-100, 400)
     ax3 = ax2.twinx()
-    ax3.plot(g_axis[ok], op_axis["a2"], color="C3", label="abs(Av2)")
+    ax3.plot(g_ok, op_axis["a2"], color="C3", label="abs(Av2)")
     ax3.set_ylabel("abs(Av2)")
     ax2.set_title("(b)", loc="left")
     ax2.legend(loc="upper left")
@@ -321,33 +369,56 @@ def main():
     rep.figure(fig, "null", f"(a) VDS2 and VGS2 at the HD2 null of M2 and (b) the headroom VDS1 - VDsat1 of M1 and the gain of M2 against (gm/ID)2 at VR1 = {VR1:g} V; "
                             f"dashed: the {HEADROOM_MIN * 1e3:.0f} mV margin, dash-dotted: the chosen (gm/ID)2.")
 
+    fig, axes = figure(1, 2, size=(8.4, 3.6))
+    for ax, y, label in ((axes[0], ratio_nf, "ID2/ID1"), (axes[1], itot_axis * 1e3, "ID1 + ID2 (mA)")):
+        ax.plot(g_ok, y, "--", color="C0", linewidth=0.9)
+        ax.plot(g_ok, np.where(eligible_axis, y, np.nan), color="C0")
+        ax.set_xlabel("(gm/ID)2 (S/A)")
+        ax.set_ylabel(label)
+    axes[0].plot(g2, ratio2, "ko")
+    axes[1].plot(g2, itot * 1e3, "ko")
+    axes[0].set_ylim(0, 30)
+    axes[1].set_ylim(0, 40)
+    axes[0].set_title("(a)", loc="left")
+    axes[1].set_title("(b)", loc="left")
+    rep.figure(fig, "sizing", f"(a) ID2/ID1 and (b) the supply current at which the exact analysis gives NF = {NF_DESIGN:g} dB at 2.4 GHz, for each (gm/ID)2 of the HD2 null; dashed: M1 with "
+                              f"less than {HEADROOM_MIN * 1e3:.0f} mV of headroom; the dot is the chosen design.")
+
     fig, axes = figure(1, 2, size=(8.4, 3.8), sharey=True)
-    for g in g_curves:
-        axes[0].plot(ratio_axis, nf_curves[g], label=f"{g:g}")
+    for k, g in enumerate(g_curves):
+        axes[0].plot(ratio_axis, nf_lf_curves[k], color=f"C{k}", label=f"{g:g}")
+        axes[0].plot(ratio_axis, nf_book_curves[k], color=f"C{k}", linestyle="--", linewidth=0.8)
+        style = "-" if head_curves[k] >= HEADROOM_MIN else "--"
+        axes[1].plot(ratio_axis, nf_24_curves[k], style, color=f"C{k}", label=f"{g:g}")
         j = np.nonzero(g_scan == g)[0]
         if len(j):
-            style = "-" if eligible[j[0]] else "--"
-            axes[1].plot(ratio_scan, nf_scan[j[0]], style, marker="o", markersize=3, label=f"{g:g}")
+            axes[1].plot(ratio_scan, nf_scan[j[0]], "o", color=f"C{k}", markersize=3.5)
     for ax in axes:
         ax.axhline(NF_SPEC, color="k", linestyle="--", linewidth=0.9)
-        ax.axvline(RATIO, color="gray", linestyle="-.", linewidth=0.9)
+        ax.axvline(d.ratio, color="gray", linestyle="-.", linewidth=0.9)
         ax.set_xlabel("ID2/ID1")
     axes[0].set_ylabel("NF (dB)")
     axes[0].set_ylim(1, 5)
     axes[0].set_xlim(0, 20)
     axes[1].set_xlim(0, 20)
-    axes[0].set_title("(a) formula of Example 5.4", loc="left", fontsize=9)
-    axes[1].set_title("(b) ngspice at 2.4 GHz", loc="left", fontsize=9)
+    axes[0].set_title("(a) low frequency", loc="left", fontsize=9)
+    axes[1].set_title("(b) 2.4 GHz", loc="left", fontsize=9)
     axes[0].legend(title="(gm/ID)2 (S/A)", ncol=2, fontsize=7)
-    rep.figure(fig, "nf_ratio", f"Noise figure against ID2/ID1 along the HD2 null for various (gm/ID)2: (a) the book's formula, (b) ngspice at 2.4 GHz "
-                                f"(dashed: M1 with less than {HEADROOM_MIN * 1e3:.0f} mV of headroom); dashed horizontal: {NF_SPEC:g} dB, dash-dotted: ID2/ID1 = {RATIO:g}.")
+    rep.figure(fig, "nf_ratio", f"Noise figure against ID2/ID1 along the HD2 null for various (gm/ID)2: (a) in the middle of the band, the exact analysis (solid) and the book's formula (dashed); "
+                                f"(b) at 2.4 GHz, the exact analysis (lines; dashed with less than {HEADROOM_MIN * 1e3:.0f} mV of headroom) and ngspice (dots). Dashed horizontal: {NF_SPEC:g} dB; dash-dotted: the chosen ID2/ID1.")
+    if k_free == k_best:
+        choice_note = f"is lowest at (gm/ID)2 = {g2:g} S/A, where M1 keeps {head_axis[k_best] * 1e3:.0f} mV, so the margin of {HEADROOM_MIN * 1e3:.0f} mV does not change the choice"
+    else:
+        choice_note = (f"is lowest at (gm/ID)2 = {g_ok[k_free]:g} S/A ({itot_axis[k_free] * 1e3:.1f} mA), but M1 keeps only {head_axis[k_free] * 1e3:.0f} mV there, short of the "
+                       f"{HEADROOM_MIN * 1e3:.0f} mV required, so the design is at {g2:g} S/A")
     rep.text(f"""
-        More ID2 lowers the noise figure of the book's formula (second figure, a) toward the floor that F1, F4 and the R1 part of F3 leave. At 2.4 GHz (b) W2 and its capacitance grow in proportion to ID2, so the curves flatten and, near 7 S/A, rise again: at
-        (gm/ID)2 = {g2:g} S/A the lowest NF at 2.4 GHz is {nf_scan[k_best, j_min]:.2f} dB, at ID2/ID1 = {ratio_scan[j_min]:g}. Along the null, (gm/ID)2 trades gain for speed: a higher value gives a larger |Av2| = |a1| and less noise from
-        the resistors, but a lower fT2 and more capacitance per unit of gm; a lower value is faster, but the null then allows less gain and leaves M1 less headroom (VDS1 - VDsat1 = {head_tab[0] * 1e3:.0f} mV at {g_table[0]:g} S/A, first figure). With the
-        book's ID2/ID1 = {RATIO:g}, NF at 2.4 GHz is lowest at (gm/ID)2 = {g2:g} S/A ({nf_scan[k_best, j_ref]:.2f} dB), where M1 keeps {head_scan[k_best] * 1e3:.0f} mV, more than the {HEADROOM_MIN * 1e3:.0f} mV margin required here; the margin does not
-        change the choice ({'the same value wins without it' if k_free == k_best else f'{g_scan[k_free]:g} S/A would win without it'}). The specification of {NF_SPEC:g} dB at 2.4 GHz needs only ID2/ID1 ≈ {nf_vs_ratio:.1f}; {RATIO:g} is kept as in the book and leaves
-        {NF_SPEC - nf_scan[k_best, j_ref]:.2f} dB of margin.
+        For each (gm/ID)2 of the null the exact analysis gives the smallest ID2/ID1 at which NF at 2.4 GHz is {NF_DESIGN:g} dB (Figure 5.5-2 a). Because W2 and its capacitance grow with ID2, NF at
+        2.4 GHz has a minimum in ID2/ID1 (Figure 5.5-3 b) and no ratio reaches {NF_DESIGN:g} dB above (gm/ID)2 = {g_reach:g} S/A. Along the null, (gm/ID)2 trades gain for speed: a higher value gives a larger |Av2| = |a1| and less noise from
+        the resistors, but a lower fT2 and more capacitance per unit of gm; a lower value is faster, but the null then allows less gain and leaves M1 less headroom (VDS1 - VDsat1 = {head_tab[0] * 1e3:.0f} mV at {g_table[0]:g} S/A, Figure 5.5-1 b). The supply current
+        (Figure 5.5-2 b) {choice_note}: the design is (gm/ID)2 = {g2:g} S/A, ID2/ID1 = {d.ratio:.2f}, {itot * 1e3:.1f} mA. The exact analysis gives NF = {float(d.ac([F_APP])['NF'][0]):.2f} dB at 2.4 GHz for it;
+        the book's ID2/ID1 = {BOOK_RATIO:g} would cost {d_before['itot'] * 1e3:.1f} mA and give {nf_before_ex:.2f} dB there (table below). ngspice on the grid of the dots (Figure 5.5-3 b) differs from the exact analysis by at most
+        {np.max(scan_diff) * 100:.1f} % ({nf_scan_ex[k_worst, j_worst]:.3f} against {nf_scan[k_worst, j_worst]:.3f} dB at (gm/ID)2 = {g_scan[k_worst]:g} S/A, ID2/ID1 = {ratio_scan[j_worst]:g}) over the {int(usable.sum())} points with at least
+        {HEADROOM_MIN * 1e3:.0f} mV of headroom; the noise analysis of the scan has 12 points per decade, so part of that is interpolation.
     """)
     cols = ["Quantity", "Book, 65 nm, L = 80 nm", f"{std.name}, L = {eng(L, 'm')}"]
     rep.table(cols, [
@@ -355,13 +426,28 @@ def main():
         ["W2 (µm)", BOOK["w2"], d["w2"] * 1e6], ["W1 (µm)", BOOK["w1"], d["w1"] * 1e6],
         ["R2 (Ω)", BOOK["r2"], d["r2"]], ["R1 (Ω)", BOOK["r1"], d["r1"]], ["RB (Ω)", BOOK["rb"], d["rb"]], ["fT2 (GHz)", BOOK["ft2"], d["ft2"] / 1e9],
         ["fT1 (GHz)", BOOK["ft1"], d["ft1"] / 1e9], ["fcin (GHz)", BOOK["fcin"], d["fcin"] / 1e9], ["(gm/ID)2 (S/A)", BOOK["gm_id2"], g2],
-        ["ID2 (mA)", BOOK["id2"], d["id2"] * 1e3], ["ID1 (mA)", BOOK["id1"], d["id1"] * 1e3],
-    ], caption=f"Table 5.10 for ID2/ID1 = {RATIO:g}: the design against the book's (VDS1 = VDD - VR1 - VGS2 is implied by the book's values).")
+        ["ID2 (mA)", BOOK["id2"], d["id2"] * 1e3], ["ID1 (mA)", BOOK["id1"], d["id1"] * 1e3], ["ID2/ID1", BOOK_RATIO, d.ratio],
+    ], caption=f"Table 5.10: the design (ID2/ID1 = {d.ratio:.2f}) against the book's (ID2/ID1 = {BOOK_RATIO:g}); VDS1 = VDD - VR1 - VGS2 is implied by the book's values; fcin is the book's estimate.")
     rep.text(f"""
         VG1 = {d['vb']:.3f} V is above the {VDD:g} V supply, as in the book, so the gate of M1 comes from a separate rail; the LV devices tolerate 1.5 V. M1 is {d['w1'] / (BOOK['w1'] * 1e-6):.1f} times the book's width ({d['w1'] * 1e6:.0f} µm): to
         match the gain of M2 it must run at (gm/ID)1 = {d['gm_id1']:.1f} S/A, where the current density of {std.name} is low. M2 is {d['w2'] / (BOOK['w2'] * 1e-6):.2f} times as wide and draws {d['id2'] / (BOOK['id2'] * 1e-3):.2f} times the current.
         fT1 = {d['ft1'] / 1e9:.1f} GHz and fT2 = {d['ft2'] / 1e9:.1f} GHz are well below the book's {BOOK['ft1']:g} and {BOOK['ft2']:g} GHz, the process being slower. The gain at the null, |Av2| = {d['a2']:.2f}, is larger than the book's
         {BOOK['av'] / 2:.2f} (half of its Av = {BOOK['av']:g}).
+    """)
+    rep.table(
+        ["Quantity", f"Book's ID2/ID1 = {BOOK_RATIO:g}, (gm/ID)2 = {BEFORE['g2']:g} S/A", f"Exact analysis, ID2/ID1 = {d.ratio:.2f}, (gm/ID)2 = {g2:g} S/A"],
+        [["ID1 (mA)", d_before["id1"] * 1e3, d["id1"] * 1e3], ["ID2 (mA)", d_before["id2"] * 1e3, d["id2"] * 1e3], ["Supply current ID1 + ID2 (mA)", d_before["itot"] * 1e3, itot * 1e3],
+         ["W1 (µm)", d_before["w1"] * 1e6, d["w1"] * 1e6], ["W2 (µm)", d_before["w2"] * 1e6, d["w2"] * 1e6], ["R2 (Ω)", d_before["r2"], d["r2"]],
+         ["NF at 2.4 GHz, exact analysis (dB)", nf_before_ex, float(d.ac([F_APP])["NF"][0])], ["NF at 2.4 GHz, ngspice (dB)", before["sm"]["nf_app"], sm["nf_app"]],
+         ["NF at 1 GHz, ngspice (dB)", before["sm"]["nf_1g"], sm["nf_1g"]], ["Upper edge of the band with NF ≤ 2.4 dB, ngspice (GHz)", before["sm"]["hi"] / 1e9, sm["hi"] / 1e9],
+         ["HD2 at -30 dBm (dBc)", before["hd2"], hd2_ref], ["IIP2 (dBm)", before["iip2"], iip2], ["P1dB (dBm)", before["p1db"], p1db],
+         ["Lowest HD2 against R2 (dBc)", before["floor"], main_run["floor"]]],
+        caption=f"The design sized with the book's ID2/ID1 = {BOOK_RATIO:g} (the first version of this section) and with the exact analysis (NF = {NF_DESIGN:g} dB at 2.4 GHz), both simulated here.",
+    )
+    rep.text(f"""
+        With the book's ID2/ID1 = {BOOK_RATIO:g} the circuit draws {d_before['itot'] * 1e3:.1f} mA and ngspice gives {before['sm']['nf_app']:.2f} dB at 2.4 GHz, {NF_SPEC - before['sm']['nf_app']:.2f} dB ({100 * (1 - before['sm']['nf_app'] / NF_SPEC):.0f} %) under the specification;
+        the exact analysis found {nf_before_ex:.2f} dB for that design and asks for ID2/ID1 = {d.ratio:.2f}: {itot * 1e3:.1f} mA ({100 * (1 - itot / d_before['itot']):.0f} % less), ID2 = {d['id2'] * 1e3:.2f} mA instead of {d_before['id2'] * 1e3:.2f} mA, W2 = {d['w2'] * 1e6:.0f} µm instead of {d_before['w2'] * 1e6:.0f} µm,
+        and ngspice gives {sm['nf_app']:.2f} dB, {NF_SPEC - sm['nf_app']:.2f} dB ({100 * (1 - sm['nf_app'] / NF_SPEC):.0f} %) under the specification. The distortion follows the bias, which the null fixes: HD2 at -30 dBm is {hd2_ref:.1f} dBc against {before['hd2']:.1f} dBc.
     """)
 
     # ---- ngspice check -----------------------------------------------------------------------------------------------------------
@@ -375,6 +461,13 @@ def main():
         the first-order line and the second-order line through that point. The coupling capacitor at the input (1 µF) does not discharge within the run, so the bias of the input stays at the operating point's
         while the signal swings, as it would with an ideal bias source.
     """)
+    rep.text(f"""
+        The prediction is the exact small-signal analysis of Example 5.4: the nodal equations of the circuit with the unknowns vin, d1 and d2, from gm, gmb, gds, the capacitances at the source and drain nodes and the noise
+        currents of the lookups, solved at every frequency of the simulation. The tables do not hold the transcapacitances of the drain and source charges; taking them from the operating point of the simulator
+        instead changes the capacitance at the input, its cutoff and the noise figure at 1 and 2.4 GHz by at most {tc_effect:.1f} %, so the analysis uses none.
+    """)
+    i_k90, i_k110 = int(np.argmin(abs(kappa - 0.9))), int(np.argmin(abs(kappa - 1.1)))
+    lin_amp = lambda dbc: 10 ** (dbc / 20)
     rep.compare([
         ("(gm/ID)2 (S/A)", g2, ops["m2_gm"] / ops["m2_id"]),
         ("ID2 (mA)", d["id2"] * 1e3, ops["m2_id"] * 1e3),
@@ -385,30 +478,41 @@ def main():
         ("VDS1 (V)", d["vds1"], ops["m1_vds"]),
         ("VDS2 (V)", d["vds2"], ops["m2_vds"]),
         ("VG1 (V)", d["vb"], ops["v(g1)"]),
-        ("Av = vod/vin", d["av"], abs(at("av"))),
-        ("abs(Av1), vd1/vin", d["a2"], av1),
-        ("abs(Av2), vd2/vin", d["a2"], av2),
+        ("Av = vod/vin", abs(at_ex("av", f_min)), abs(at_sim("av", f_min))),
+        ("abs(Av1), vd1/vin", abs(at_ex("a1", f_min)), av1),
+        ("abs(Av2), vd2/vin", abs(at_ex("a2", f_min)), av2),
         ("Cin = Css1 + Cgg2 (pF)", cin_book * 1e12, (ops["m1_css"] + ops["m2_cgg"]) * 1e12),
-        ("NF at the minimum, book's formula (dB)", d["NF"], sm["nf_min"]),
-        ("NF at the minimum, exact small-signal circuit (dB)", d["NF_lf"], sm["nf_min"]),
-        ("F1 + F2 (M1, M2)", d["f1"] + d["f2"], at("F12")),
-        ("F3 (R1, R2)", d["f3"], at("F3")),
-        ("F4 (RB)", d["f4"], at("F4")),
-    ], caption=f"Design at (gm/ID)2 = {g2:g} S/A, VR1 = {VR1:g} V and ID2/ID1 = {RATIO:g}. The noise rows are at {eng(sim['fn'][i_min], 'Hz')}, where the simulated NF is lowest; the book's noise formula "
-               f"does not depend on frequency.")
-    estimates = [
-        ("Capacitance at the input as the source sees it (S11 at 100 MHz), against Css1 + Cgg2 (pF)", cin_book * 1e12, cin_sim * 1e12),
-        ("The same against Css1 + Cgg2 with the Miller effect on Cgd2 (pF)", cin_miller * 1e12, cin_sim * 1e12),
-        ("fcin against the -3 dB frequency of vin/vs (GHz)", d["fcin"] / 1e9, f_in / 1e9),
-        ("fcin with the Miller effect against the same (GHz)", d["fcin_miller"] / 1e9, f_in / 1e9),
-    ]
-    rep.table(["Hand estimate of the input node", "Estimate", "ngspice", "Difference"], [[q, e, s, f"{100 * (s / e - 1):+.1f} %"] for q, e, s in estimates],
-              caption="The book's estimate of the input node (a first-order RC built from the capacitances of the lookups) against the simulation. It is a simplification of the circuit's "
-                      "response, not a prediction of the tables, and is kept apart from the lookup-against-ngspice table above.")
+        ("NF at the minimum (dB)", ex_nf_min, sm["nf_min"]),
+        ("F at the minimum", 10 ** (ex_nf_min / 10), 10 ** (sm["nf_min"] / 10)),
+        ("F1 + F2 (M1, M2), at the frequency of the simulated minimum", ex["f12"][i_min], sim["F12"][i_min]),
+        ("F3 (R1, R2), same frequency", ex["f3"][i_min], sim["F3"][i_min]),
+        ("F4 (RB), same frequency", ex["f4"][i_min], sim["F4"][i_min]),
+        ("NF at 1 GHz (dB)", at_ex("NF", 1e9), at_sim("NF", 1e9)),
+        ("NF at 2.4 GHz (dB)", at_ex("NF", F_APP), at_sim("NF", F_APP)),
+        (f"NF at 2.4 GHz at the worst of the {int(usable.sum())} points of the scan (dB)", nf_scan_ex[k_worst, j_worst], nf_scan[k_worst, j_worst]),
+        ("Capacitance the source sees at 100 MHz, from S11 (pF)", cin_ex * 1e12, cin_sim * 1e12),
+        ("-3 dB frequency of vin/vs (GHz)", f_in_ex / 1e9, f_in / 1e9),
+        ("-3 dB frequency of vod/vs (GHz)", f_od_ex / 1e9, f_od / 1e9),
+        ("Magnitude of S11 at 1 GHz", abs(at_ex("s11", 1e9)), abs(at_sim("s11", 1e9))),
+        ("Magnitude of S11 at 2.4 GHz", abs(at_ex("s11", F_APP)), abs(at_sim("s11", F_APP))),
+        ("HD2 of M2 alone with R2 at 0.90 of the null's value (amplitude ratio)", lin_amp(hd2_lookup[i_k90]), lin_amp(hd2_stage[i_k90])),
+        ("HD2 of M2 alone with R2 at 1.10 of the null's value (amplitude ratio)", lin_amp(hd2_lookup[i_k110]), lin_amp(hd2_stage[i_k110])),
+    ], caption=f"Design at (gm/ID)2 = {g2:g} S/A, VR1 = {VR1:g} V and ID2/ID1 = {d.ratio:.2f}: the lookups (the exact analysis for everything that depends on frequency; the derivatives of the tables for HD2) "
+               f"against ngspice. The noise rows at the minimum are at {eng(f_min, 'Hz')}, where the simulated NF is lowest; the point of the scan is the one where ngspice and the analysis differ most.")
+    rep.book_formula([
+        ("NF at the minimum (dB)", d["NF"], sm["nf_min"]),
+        ("F at the minimum", d["F"], 10 ** (sm["nf_min"] / 10)),
+        ("F1 + F2 (M1, M2)", d["f1"] + d["f2"], sim["F12"][i_min]),
+        ("F3 (R1, R2)", d["f3"], sim["F3"][i_min]),
+        ("Css1 + Cgg2 (pF), against the capacitance the source sees at 100 MHz", cin_book * 1e12, cin_sim * 1e12),
+        ("The same with the Miller effect on Cgd2 (pF)", cin_miller * 1e12, cin_sim * 1e12),
+        ("fcin (GHz), against the -3 dB frequency of vin/vs", d["fcin"] / 1e9, f_in / 1e9),
+        ("fcin with the Miller effect (GHz)", d["fcin_miller"] / 1e9, f_in / 1e9),
+    ], caption="The book's closed forms for the same design (the noise terms of p. 270, fcin of p. 272) against ngspice; not part of the lookups' agreement.")
     rep.table(["Quantity", "Book, SPICE", f"{std.name}, ngspice"], [
         ["(gm/ID)2 (S/A)", BOOK_SPICE["gm_id2"], ops["m2_gm"] / ops["m2_id"]], ["(gm/ID)1 (S/A)", BOOK_SPICE["gm_id1"], ops["m1_gm"] / ops["m1_id"]],
         ["ID2 (mA)", BOOK_SPICE["id2"], ops["m2_id"] * 1e3], ["ID1 (mA)", BOOK_SPICE["id1"], ops["m1_id"] * 1e3],
-        ["Av", BOOK_SPICE["av"], abs(at("av"))], ["NF at 1 GHz (dB)", BOOK_SPICE["nf_1g"], sm["nf_1g"]], ["NF at 2.4 GHz (dB)", BOOK_SPICE["nf_24"], sm["nf_app"]],
+        ["Av", BOOK_SPICE["av"], abs(at_sim("av", f_min))], ["NF at 1 GHz (dB)", BOOK_SPICE["nf_1g"], sm["nf_1g"]], ["NF at 2.4 GHz (dB)", BOOK_SPICE["nf_24"], sm["nf_app"]],
         ["IIP2 (dBm)", BOOK_SPICE["iip2"], iip2], ["P1dB (dBm)", BOOK_SPICE["p1db"], p1db],
         ["Fundamental out at -30 dBm in (dBm)", BOOK_SPICE["fund_out"], p_fund[i_ref]], ["Second harmonic out at -30 dBm in (dBm)", BOOK_SPICE["second_out"], p_second[i_ref]],
         ["HD2 at -30 dBm (dBc)", BOOK_SPICE["second_out"] - BOOK_SPICE["fund_out"], hd2_ref],
@@ -420,7 +524,7 @@ def main():
                                 ("sg13_lv_rf_nmos, cells of 40 µm (M1 and M2)", "C3", 1.0), ("sg13_lv_pmos (M1 and M2)", "C2", 1.0)):
         s = cand[label]["small"]
         ax.semilogx(s["fn"], s["NF"], color=color, linewidth=width, label=label.replace(" (M1 and M2)", ""))
-    ax.axhline(d["NF"], color="k", linestyle="--", linewidth=1, label=f"book's formula, {d['NF']:.2f} dB")
+    ax.semilogx(fn, ex["NF"], "k--", linewidth=1, label="exact analysis, standard nMOS")
     ax.axhline(NF_SPEC, color="gray", linestyle=":", linewidth=1)
     ax.axvline(F_APP, color="gray", linestyle="-.", linewidth=0.8)
     ax.set_ylim(0, 5)
@@ -428,7 +532,7 @@ def main():
     ax.set_xlabel("Frequency (Hz)")
     ax.set_ylabel("NF (dB)")
     ax.legend(loc="upper center", fontsize=7)
-    rep.figure(fig, "nf_frequency", f"Simulated noise figure against frequency (the book's Figure 5.25), with the main alternatives; dotted: {NF_SPEC:g} dB, dash-dotted: 2.4 GHz.")
+    rep.figure(fig, "nf_frequency", f"Simulated noise figure against frequency (the book's Figure 5.25), with the main alternatives and the exact analysis of the standard design; dotted: {NF_SPEC:g} dB, dash-dotted: 2.4 GHz.")
 
     fig, ax = figure(size=(6.4, 4.2))
     ax.plot(pin, p_fund, linewidth=2.2, label="Fundamental")
@@ -466,19 +570,22 @@ def main():
         [f"Complete LNA, R2 at {main_run['k0']:.3f} of its value (lowest HD2, parabola through the points around it), ngspice", main_run["floor"]],
     ], caption="Where the second harmonic comes from.")
     rep.text(f"""
-        The operating point lands on the lookups (ID1 within {abs(ops['m1_id'] / d['id1'] - 1) * 100:.2f} %, ID2 within {abs(ops['m2_id'] / d['id2'] - 1) * 100:.2f} %). The simulated gain is {abs(at('av')):.2f} against {d['av']:.2f}, with
-        the two paths at |Av1| = {av1:.2f} and |Av2| = {av2:.2f}. NF reaches {sm['nf_min']:.2f} dB at {eng(sim['fn'][i_min], 'Hz')} and is {sm['nf_1g']:.2f} dB at 1 GHz and {sm['nf_app']:.2f} dB at 2.4 GHz,
-        below {NF_SPEC:g} dB from {eng(sm['lo'], 'Hz')} to {eng(sm['hi'], 'Hz')}. The book's formula gives {d['NF']:.2f} dB: as in Example 5.4 its F3 leaves out the loading of R1 and R2
-        by the transistors' output conductances, and the exact small-signal circuit (NF = {d['NF_lf']:.2f} dB) agrees with ngspice within {abs(d['NF_lf'] - sm['nf_min']):.2f} dB. The input node's -3 dB frequency is {f_in / 1e9:.2f} GHz, below the book's
-        fcin ({d['fcin'] / 1e9:.2f} GHz) and below its Miller-corrected value ({d['fcin_miller'] / 1e9:.2f} GHz): from S11 the source sees {cin_sim * 1e12:.2f} pF at the input, {cin_sim / cin_book:.1f} times Css1 + Cgg2 and {cin_sim / cin_miller:.2f} times the estimate
-        with the Miller effect, and RS/2 with that capacitance gives {f_cin_sim / 1e9:.2f} GHz. The outputs d1 and d2 have their -3 dB at {f_d1 / 1e9:.1f} and {f_d2 / 1e9:.1f} GHz. S11 is
-        {20 * np.log10(abs(lna.at_frequency(ac_f, sim['s11'], 1e8))):.0f} dB at 100 MHz and {sm['s11_app']:.1f} dB at 2.4 GHz; the sp analysis gives {20 * np.log10(abs(lna.at_frequency(fs11, s11_sp, F_APP))):.1f} dB at 2.4 GHz.
+        The operating point lands on the lookups (ID1 within {abs(ops['m1_id'] / d['id1'] - 1) * 100:.2f} %, ID2 within {abs(ops['m2_id'] / d['id2'] - 1) * 100:.2f} %). The simulated gain is {abs(at_sim('av', f_min)):.2f} against {abs(at_ex('av', f_min)):.2f} from the analysis, with
+        the two paths at |Av1| = {av1:.2f} and |Av2| = {av2:.2f}. NF reaches {sm['nf_min']:.2f} dB at {eng(f_min, 'Hz')} (exact analysis: {ex_nf_min:.2f} dB) and is {sm['nf_1g']:.2f} dB at 1 GHz and {sm['nf_app']:.2f} dB at 2.4 GHz ({at_ex('NF', 1e9):.2f} and {at_ex('NF', F_APP):.2f} dB from
+        the analysis), below {NF_SPEC:g} dB from {eng(sm['lo'], 'Hz')} to {eng(sm['hi'], 'Hz')}. F4 agrees within {pct(ex['f4'][i_min], sim['F4'][i_min]):.2f} %, F3 within {pct(ex['f3'][i_min], sim['F3'][i_min]):.2f} % and F1 + F2 within {pct(ex['f12'][i_min], sim['F12'][i_min]):.1f} % ({sim['F12'][i_min] - ex['f12'][i_min]:+.4f} in F, simulated minus exact).
+        The book's formula gives {d['NF']:.2f} dB, {d['NF'] - sm['nf_min']:.2f} dB higher than ngspice at the minimum: as in Example 5.4 its F3 ({d['f3']:.3f} against {sim['F3'][i_min]:.3f}) leaves out the loading of R1 and R2
+        by the transistors' output conductances (gds2 R2 = {d['gds_id2'] * d['vr2']:.2f}, gds1 R1 = {d['gds1'] * d['r1']:.2f}). The input node's -3 dB frequency is {f_in / 1e9:.2f} GHz in ngspice and {f_in_ex / 1e9:.2f} GHz from the analysis, below the book's
+        fcin ({d['fcin'] / 1e9:.2f} GHz) and below its Miller-corrected value ({d['fcin_miller'] / 1e9:.2f} GHz). From S11 the source sees {cin_sim * 1e12:.2f} pF at 100 MHz ({cin_ex * 1e12:.2f} pF from the analysis), {cin_sim / cin_book:.1f} times Css1 + Cgg2 = {cin_book * 1e12:.2f} pF: the Miller
+        multiplication of Cgd2 by |Av2| adds {c_miller * 1e12:.2f} pF, which the book neglects, and the capacitance at the drain of M1, which gds1 reflects into the source node through the in-phase gain |Av1| = {a1_ex:.2f}, another {c_reflected * 1e12:.2f} pF; together {cin_terms * 1e12:.2f} pF.
+        The outputs d1 and d2 have their -3 dB at {f_d1 / 1e9:.1f} and {f_d2 / 1e9:.1f} GHz (vod/vs: {f_od / 1e9:.2f} GHz). S11 is
+        {20 * np.log10(abs(lna.at_frequency(f_ac, sim['s11'], 1e8))):.0f} dB at 100 MHz and {sm['s11_app']:.1f} dB at 2.4 GHz; the sp analysis gives {20 * np.log10(abs(lna.at_frequency(fs11, s11_sp, F_APP))):.1f} dB at 2.4 GHz.
     """)
     rep.text(f"""
         Distortion. At -30 dBm the second harmonic is {hd2_ref:.1f} dBc ({p_second[i_ref]:.1f} dBm at the output) and the third {hd3_ref:.1f} dBc; the first-order and second-order lines through that point give IIP2 = {iip2:.1f} dBm,
         and the gain has fallen by 1 dB at {p1db:.1f} dBm. The second harmonic follows its second-order line up to about {pin_dev:g} dBm; above that the uncancelled higher-order terms take over, so the cancellation does not help against
         large blockers, as in the book. The decomposition table separates the sources. M2 alone, biased at the null, is down at {hd2_alone:.1f} dBc in ngspice (the lookups give {hd2_look1:.0f} dBc, an exact null within the tables' resolution), and the R2 at which
-        M2 alone is lowest is {kappa[int(np.argmin(hd2_stage))]:.2f} times the lookups' value, so the lookups place the null correctly. In the complete LNA the residual comes from M1: with M1 replaced by a linear source the circuit is at {hd2_lin:.1f} dBc.
+        M2 alone is lowest is {kappa[int(np.argmin(hd2_stage))]:.2f} times the lookups' value, so the lookups place the null correctly; away from the null, with R2 at 0.90 and 1.10 times its value, the lookups' second harmonic of M2 is
+        {hd2_lookup[i_k90]:.1f} and {hd2_lookup[i_k110]:.1f} dBc against {hd2_stage[i_k90]:.1f} and {hd2_stage[i_k110]:.1f} dBc in ngspice. In the complete LNA the residual comes from M1: with M1 replaced by a linear source the circuit is at {hd2_lin:.1f} dBc.
         M1's channel current reaches vod only through the imperfect cancellation between the two paths: RB shunts the input node, R1 and |Av2| RS differ, and {leak * 100:.0f} % of the transfer that the current would have without the balun remains
         (the same imbalance gives F1 > 0). Its second-order products therefore raise the HD2 of the circuit, and as R2 is scaled (figure) the lowest HD2 lies at {main_run['k0']:.3f} of the lookups' R2, {main_run['floor']:.1f} dBc, where M2's null and M1's
         residual cancel. The notch is narrow: R2 1 % from its best value leaves {main_run['hd2_off']:.0f} dBc, and the as-sized R2, {abs(1 - main_run['k0']) * 100:.1f} % from it, {hd2_ref:.0f} dBc, so a real design trims it, which is the stringent
@@ -488,11 +595,15 @@ def main():
     # ---- differences ----------------------------------------------------------------------------------------------------------
     rep.heading("Differences from the book")
     rep.bullets([
-        f"The channel length is {eng(L, 'm')}, the process's shortest, in place of 80 nm: the widths and currents are larger (W1 {d['w1'] / (BOOK['w1'] * 1e-6):.1f} times, W2 {d['w2'] / (BOOK['w2'] * 1e-6):.2f} times the book's) and fT1 and fT2 are {d['ft1'] / 1e9:.1f} and {d['ft2'] / 1e9:.1f} GHz against 24.6 and 73.4 GHz.",
-        f"(gm/ID)2 = {g2:g} S/A (the book: 7.38) is the value on a 0.5 S/A grid at which ngspice gives the lowest NF at 2.4 GHz for ID2/ID1 = {RATIO:g} with M1 at least {HEADROOM_MIN * 1e3:.0f} mV above VDsat1; the book states only VDS1 > VDsat1 and does not say how 7.38 was chosen.",
+        f"The channel length is {eng(L, 'm')}, the process's shortest, in place of 80 nm: W1 is {d['w1'] / (BOOK['w1'] * 1e-6):.1f} times and W2 {d['w2'] / (BOOK['w2'] * 1e-6):.2f} times the book's, and fT1 and fT2 are {d['ft1'] / 1e9:.1f} and {d['ft2'] / 1e9:.1f} GHz against 24.6 and 73.4 GHz.",
+        f"(gm/ID)2 = {g2:g} S/A (the book: 7.38) and ID2/ID1 = {d.ratio:.2f} (the book: {BOOK_RATIO:g}) come from the exact analysis: the pair on the HD2 null with the least supply current ({itot * 1e3:.1f} mA, the book's ratio would need {d_before['itot'] * 1e3:.1f} mA) "
+        f"for which NF is {NF_DESIGN:g} dB at 2.4 GHz and M1 is at least {HEADROOM_MIN * 1e3:.0f} mV above VDsat1; the book states only VDS1 > VDsat1 and does not say how 7.38 was chosen. ngspice gives {sm['nf_app']:.2f} dB, {NF_SPEC - sm['nf_app']:.2f} dB under the {NF_SPEC:g} dB specification.",
         f"The HD2 null is found with the same loop as the book's (VDS2 from VDD - VDS - U = 0); the lookups' derivatives (GM2, GDS2, X11) replace its blkm. HD2 of the circuit is higher than M2's own because of the residual of M1, and its lowest value against R2 lies at {main_run['k0']:.3f} of the lookups' R2.",
         f"The book's text quotes HD2 = -90.8 dB for the second harmonic's power in dBm; relative to the fundamental it is -67.7 dBc, against {hd2_ref:.1f} dBc here ({iip2:.1f} dBm IIP2 against 37.7 dBm).",
-        f"The transient analyses use reltol = 1e-4: the RF models' non-quasi-static states make ngspice's time step collapse at 1e-5 or less. For the standard design the result is the same as with 1e-6 to {abs(hd2_tight - hd2_ref):.2f} dB.",
+        f"The transient analyses use reltol = 1e-4: the RF models' non-quasi-static states make ngspice's time step collapse at 1e-5 or less, and at some bias points and signal levels even at 1e-4; a run that does not finish "
+        f"in {lna.TRAN_TIMEOUT} s is repeated with reltol = 3e-4 and then 1e-3 ({len(lna.RETRIED)} runs of this section, {sum(1 for name in lna.RETRIED if not any(tag in name for tag in ('rf_', 'pmos')))} of them for a standard nMOS design). "
+        f"For the standard design the result is the same as with 1e-6 to {abs(hd2_tight - hd2_ref):.2f} dB.",
+        "The book's F3 neglects the loading of R1 and R2 by the output conductances of the transistors, and its fcin (with or without the Miller effect) the capacitance that M1's drain node reflects into the input; the exact analysis, built from the same lookups, has both and reproduces ngspice.",
     ])
 
     for key, unit in (("w1", "m"), ("w2", "m"), ("id1", "A"), ("id2", "A"), ("r1", "ohm"), ("r2", "ohm"), ("rb", "ohm"), ("vb", "V"), ("vds2", "V"), ("vgs2", "V"), ("av", ""), ("fcin", "Hz"), ("NF", "dB")):
@@ -500,7 +611,10 @@ def main():
     rep.value("L", L, "m")
     rep.value("device", std.name)
     rep.value("gm_id2", g2, "S/A")
-    rep.value("ratio", RATIO, "")
+    rep.value("ratio", d.ratio, "")
+    rep.value("supply_current", itot, "A")
+    rep.value("supply_current_book_ratio", d_before["itot"], "A")
+    rep.value("nf_exact_2g4", float(d.ac([F_APP])["NF"][0]), "dB")
     rep.value("nf_ngspice_1g", sm["nf_1g"], "dB")
     rep.value("nf_ngspice_2g4", sm["nf_app"], "dB")
     rep.value("band_upper_2g4dB", sm["hi"], "Hz")
