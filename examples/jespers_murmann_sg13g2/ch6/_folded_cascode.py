@@ -15,6 +15,12 @@ Equations of the book (section 6.2, p. 341-363), with the errata that concern th
     (6.55)-(6.59) slewing (Section 6.2.3), with the corrected (6.58):
             wu1 = (X - 1 + ln(1/(ed X))) / ts,  X = vOD,final (beta/2) (gm/ID)1
 
+The design flow does not stop at the closed forms: `loop_exact` is the same analysis in closed form for the loop gain (with
+the low-frequency Miller effect of the input pair and the body transconductance of the cascodes) and for the pole of the fold node
+(with all the node's conductances), and `analyze` is the nodal analysis of the sized circuit (loop gain, step, noise) that the
+examples compare with ngspice. The closed forms of the book stay in `loop_quantities` (`L0_650`, `L0_652`, `fp2_638`, ...) for the
+book's-formula tables.
+
 The folded cascode of Figure 6.15 has the input pair M1a,b, the current sources M2a,b of the folded
 branch (2 ID1), the cascodes M3a,b (ID1) and, on the other side of the output, the cascodes M4a,b and
 the current sources M5a,b (ID1 each). `Config` names the polarities the topology allows:
@@ -166,8 +172,13 @@ class Spec:
     FO: float = 0.5  # fan-out CL/CS
     G: float = 2.0  # closed-loop gain CS/CF
     L0_min: float = 50.0
+    L0_margin: float = 0.05  # design margin on L0_min of the flow that sizes with the exact analysis: it covers the
+    #                          analysis's own error (about 1 %) and the discrete lengths of the tables
     ratio_min: float = 4.0  # wp2/wu1 of the critically damped loop (Table 6.4), the book's requirement
     gm_id_cas: float = 15.0  # inversion level of M2 to M5 (Example 6.4)
+    noise_scale: float = 1.0  # factor on the noise factor alpha of (6.54) in the design curve: the flow sets it (`choose`) so that the
+    #                           noise of the small-signal analysis of the sized circuit, which has the noise of the cascodes and the
+    #                           actual noise bandwidth that (6.53) leaves out, is the specified one; 1 is the book's equation
     gamma: float | None = None  # thermal noise factor of every transistor: None takes it from the tables
     #                             (STH/(4 k T gm) at each bias), 0.7 is the book's value for its 65 nm models
     T: float = 300.15  # K, the tables' 27 C
@@ -182,6 +193,11 @@ class Spec:
     @property
     def beta_max(self) -> float:
         return 1 / (1 + self.G)
+
+    @property
+    def L0_target(self) -> float:
+        """The loop gain the exact-analysis flow designs for: the specification plus its margin."""
+        return self.L0_min * (1 + self.L0_margin)
 
     def wu1_required(self, beta, gm_id1):
         """Unity-gain frequency (rad/s) the loop needs for the settling time: (6.11) for small signals,
@@ -216,6 +232,10 @@ def branch(cfg: Config, role: str, gm_id, L, corner: str = "tt", temperature: in
         "jd": look("ID_W"),
         "cdd_w": look("CDD_W"),
         "css_w": look("CSS_W"),
+        "cgg_w": look("CGG_W"),
+        "cgd_w": look("CGD_W"),
+        "cbg_w": look("CBG_W"),
+        "sfl_w": look("SFL_W"),
         "cdd_gm": look("CDD_GM"),
         "gmb_gm": look("GMB_GM"),
         "wt": wt,  # transit frequency (rad/s), total gate capacitance
@@ -282,7 +302,8 @@ def input_pair(cfg: Config, L1, gm_id1, corner: str = "tt", temperature: int = 2
     at = dict(GM_ID=gm_id1, L=L1)
     look = lambda out: cfg.look("M1", out, corner, temperature, **at)
     return {
-        "gm_gds": look("GM_GDS"), "wt": look("GM_CGG"), "cgd_cgg": look("CGD_CGG"), "jd": look("ID_W"),
+        "gm_gds": look("GM_GDS"), "wt": look("GM_CGG"), "cgd_cgg": look("CGD_CGG"), "jd": look("ID_W"), "cdd_w": look("CDD_W"),
+        "cbg_w": look("CBG_W"), "sfl_w": look("SFL_W"),
         "gamma": look("STH_GM") / (4 * KB * cfg.device("M1", corner, temperature).TEMP),
     }
 
@@ -294,7 +315,19 @@ def noise_factor(s: Spec, gm_id1, gamma1, gamma2, gamma5, gm_id2, gm_id5):
     return 2 * (gamma1 + gamma5 * gm_id5 / gm_id1 + 2 * gamma2 * gm_id2 / gm_id1)
 
 
-def design_curve(s: Spec, gm_id1, in1: dict, gm_id_cas: dict, b2: dict, b5: dict, cself: float = 0.0):
+def fold_division(gm_id1, in1: dict, gm_id_cas: dict, b: dict) -> dict:
+    """What the fold node does, per unit of ID1, with every conductance of the node: M3 offers (gm3 + gmb3 + gds3)/ID1,
+    M1 and M2 leak (gds1 + gds2)/ID1. Returns the current division `kappa` = offered/(offered + leaked) and `ax`, the
+    gain from the input gate to the fold node with the output at AC ground, gm1/(offered + leaked): the Miller factor of
+    the input pair's gate-drain capacitance around the loop's crossover. The book's (6.43) leaves gds3 out and (6.47)
+    takes gm1/gm3 for the gain."""
+    g2, g3 = gm_id_cas["M2"], gm_id_cas["M3"]
+    offered = g3 * (1 + b["M3"]["gmb_gm"] + 1 / b["M3"]["gm_gds"])
+    leaked = gm_id1 / in1["gm_gds"] + 2 * g2 / b["M2"]["gm_gds"]
+    return {"kappa": offered / (offered + leaked), "ax": gm_id1 / (offered + leaked)}
+
+
+def design_curve(s: Spec, gm_id1, in1: dict, gm_id_cas: dict, b: dict, cself: float = 0.0, noise_scale=None):
     """The self-consistent design points of Example 6.5 along the gm/ID vector of M1 (small-signal settling).
 
     The book sweeps beta and looks, for each beta_k, for the gm/ID where the actual beta (6.46)
@@ -303,19 +336,22 @@ def design_curve(s: Spec, gm_id1, in1: dict, gm_id_cas: dict, b2: dict, b5: dict
     a quadratic in beta for each gm/ID:
 
         cself (1 + G) beta^2 - [A (1 + G) + cself - B] beta + [A - B (FO G + 1)] = 0,
-        A = alpha kT / vn^2,  B = (1 + Cgd/Cgg gm1/gm3) wu1 A / (kappa wT1),
+        A = alpha kT / vn^2,  B = (1 + Cgd/Cgg ax) wu1 A / (kappa wT1),
 
     with CLtot = A/beta and CF = (CLtot - cself)/(FO G + 1 - beta). The smaller root is the one that
     continues the solution for cself = 0; the larger one has CF < 0. `design_curve_sweep` does it as
-    the book does, for comparison. Returns arrays along gm/ID1 (NaN where there is no solution).
+    the book does, for comparison. kappa and the Miller gain ax are those of `fold_division` (the book's (6.43) and
+    (6.47) without their approximations). `b` holds the lookups of M2 to M5 (`branch`); the shapes of its entries,
+    of `gm_id1`, of `cself` and of `noise_scale` (default `s.noise_scale`) broadcast against each other. Returns arrays
+    (NaN where there is no solution).
     """
     gm_id1 = np.asarray(gm_id1, dtype=float)
     wu1 = 2 * math.pi * s.fu1
-    gm_id3 = gm_id_cas["M3"]
-    alpha = noise_factor(s, gm_id1, in1["gamma"], b2["gamma"], b5["gamma"], gm_id_cas["M2"], gm_id_cas["M5"])
+    alpha = (s.noise_scale if noise_scale is None else noise_scale) * noise_factor(s, gm_id1, in1["gamma"], b["M2"]["gamma"], b["M5"]["gamma"], gm_id_cas["M2"], gm_id_cas["M5"])
     A = alpha * KB * s.T / s.vod_noise**2
-    kappa = 1 / (1 + (1 / in1["gm_gds"]) * gm_id1 / gm_id3 + 2 / b2["gm_gds"])  # (6.43), last line
-    c = 1 + in1["cgd_cgg"] * gm_id1 / gm_id3
+    fold = fold_division(gm_id1, in1, gm_id_cas, b)
+    kappa = fold["kappa"]
+    c = 1 + in1["cgd_cgg"] * fold["ax"]
     B = c * wu1 * A / (kappa * in1["wt"])
     a2 = cself * (1 + s.G)
     a1 = -(A * (1 + s.G) + cself - B)
@@ -334,12 +370,12 @@ def design_curve(s: Spec, gm_id1, in1: dict, gm_id_cas: dict, b2: dict, b5: dict
     Cgg1 = gm1 / in1["wt"]
     return {
         "gm_id1": gm_id1, "beta": beta, "cltot": cltot, "CF": CF, "kappa": kappa, "gm1": gm1, "ID1": ID1,
-        "Cgg1": Cgg1, "Cin": Cgg1 * c, "alpha": alpha, "fT1": in1["wt"] / (2 * math.pi),
+        "Cgg1": Cgg1, "Cin": Cgg1 * c, "ax": fold["ax"], "alpha": alpha, "fT1": in1["wt"] / (2 * math.pi),
         "wu1": np.full(gm_id1.shape, wu1),
     }
 
 
-def design_curve_sweep(s: Spec, gm_id1, in1: dict, gm_id_cas: dict, b2: dict, b5: dict, cself=0.0, betas=None):
+def design_curve_sweep(s: Spec, gm_id1, in1: dict, gm_id_cas: dict, b: dict, cself=0.0, betas=None):
     """The same points as `design_curve`, found as the book does: a for-loop over beta_k with a
     vector of gm/ID, and the entry of the vector where the actual beta is nearest to beta_k. The
     required unity-gain frequency may depend on beta and gm/ID (`Spec.wu1_required`: slewing).
@@ -347,9 +383,9 @@ def design_curve_sweep(s: Spec, gm_id1, in1: dict, gm_id_cas: dict, b2: dict, b5
     gm_id1 = np.asarray(gm_id1, dtype=float)
     if betas is None:
         betas = s.beta_max * np.arange(0.2, 1.0005, 0.001)
-    gm_id3 = gm_id_cas["M3"]
-    alpha = noise_factor(s, gm_id1, in1["gamma"], b2["gamma"], b5["gamma"], gm_id_cas["M2"], gm_id_cas["M5"])
-    kappa = 1 / (1 + (1 / in1["gm_gds"]) * gm_id1 / gm_id3 + 2 / b2["gm_gds"])
+    alpha = s.noise_scale * noise_factor(s, gm_id1, in1["gamma"], b["M2"]["gamma"], b["M5"]["gamma"], gm_id_cas["M2"], gm_id_cas["M5"])
+    fold = fold_division(gm_id1, in1, gm_id_cas, b)
+    kappa = fold["kappa"]
     out_gm_id = np.full(len(betas), np.nan)
     out_id = np.full(len(betas), np.nan)
     for j, beta in enumerate(betas):
@@ -357,7 +393,7 @@ def design_curve_sweep(s: Spec, gm_id1, in1: dict, gm_id_cas: dict, b2: dict, b5
         CF = (cltot - cself) / (s.FO * s.G + 1 - beta)
         CS = s.G * CF
         gm1 = s.wu1_required(beta, gm_id1) * cltot / beta / kappa
-        cin = gm1 / in1["wt"] * (1 + in1["cgd_cgg"] * gm_id1 / gm_id3)
+        cin = gm1 / in1["wt"] * (1 + in1["cgd_cgg"] * fold["ax"])
         beta_actual = CF / (CF + CS + cin)
         if not np.isfinite(beta_actual).any() or not (np.nanmin(beta_actual) <= beta <= np.nanmax(beta_actual)):
             continue  # no match inside the vector (the book's interp1 returns 0)
@@ -385,7 +421,17 @@ def edge_current(cfg: Config, s: Spec, pick: dict, L1: float | None = None) -> f
     gm_id_cas, Lcas = stack(s, pick["L23"], pick["L45"])
     b = {r: branch(cfg, r, s.gm_id_cas, Lcas[r]) for r in ROLES}
     in1 = input_pair(cfg, float(cfg.device("M1").L[0]) if L1 is None else L1, g)
-    return float(np.nanmin(design_curve(s, g, in1, gm_id_cas, b["M2"], b["M5"], 0.0)["ID1"]))
+    return float(np.nanmin(design_curve(s, g, in1, gm_id_cas, b, 0.0)["ID1"]))
+
+
+def edge_gm_id1(cfg: Config, s: Spec, L1: float, L23: float = 0.5e-6, L45: float = 0.5e-6):
+    """The inversion level of the input pair with the least current among the self-consistent designs of a stack (no
+    self-loading), or None where it has none: for a curve without an interior minimum, the end of the range of designs."""
+    g = np.arange(5, 27.0001, 0.05)
+    gm_id_cas, Lcas = stack(s, L23, L45)
+    b = {r: branch(cfg, r, s.gm_id_cas, Lcas[r]) for r in ROLES}
+    ID1 = design_curve(s, g, input_pair(cfg, L1, g), gm_id_cas, b, 0.0)["ID1"]
+    return float(g[np.nanargmin(ID1)]) if np.isfinite(ID1).any() else None
 
 
 def optimize(cfg: Config, s: Spec, L1: float, gm_id_cas: dict, Lcas: dict, gm_id1=None, iterations: int = 8,
@@ -407,7 +453,7 @@ def optimize(cfg: Config, s: Spec, L1: float, gm_id_cas: dict, Lcas: dict, gm_id
     cself = 0.0
     history = []
     for _ in range(iterations):
-        curve = design_curve(s, gm_id1, in1, gm_id_cas, b["M2"], b["M5"], cself)
+        curve = design_curve(s, gm_id1, in1, gm_id_cas, b, cself)
         m = interior_minimum(curve["ID1"])
         if m is None:
             return {"feasible": False, "history": history, "L1": L1}
@@ -418,7 +464,7 @@ def optimize(cfg: Config, s: Spec, L1: float, gm_id_cas: dict, Lcas: dict, gm_id
         cself = cself_new
     last = history[-1]
     point = {k: float(curve[k][m]) if np.ndim(curve[k]) else float(curve[k]) for k in
-             ("gm_id1", "beta", "cltot", "CF", "kappa", "gm1", "ID1", "Cgg1", "Cin", "alpha", "fT1")}
+             ("gm_id1", "beta", "cltot", "CF", "kappa", "gm1", "ID1", "Cgg1", "Cin", "ax", "alpha", "fT1")}
     return {
         "feasible": True, "L1": L1, **point, "cself": last["cself"], "cself_next": last["cself_next"],
         "converged": abs(last["cself_next"] / last["cself"] - 1) < 1e-3,
@@ -430,63 +476,174 @@ def optimize(cfg: Config, s: Spec, L1: float, gm_id_cas: dict, Lcas: dict, gm_id
 # --- choosing the lengths of the output branch --------------------------------------------------------
 
 
-def length_scan(cfg: Config, s: Spec, L23, L45, L1: float, kappa=None, beta_over_max: float = FIRST_PASS_BETA,
-                with_current: bool = True) -> dict:
-    """Example 6.4 over a grid of lengths, L2 = L3 = L23 and L4 = L5 = L45 as in the book, at the inversion
-    level `s.gm_id_cas` of all four devices.
+def provisional_gm_id1(cfg: Config, L1: float) -> float:
+    """The inversion level of the input pair that the first pass of the scan assumes: `FIRST_PASS_GM_ID1`, or the
+    highest whole number below it at which the device's tables have a value at L1 (the 3.3 V devices end earlier)."""
+    g = FIRST_PASS_GM_ID1
+    while g > 8 and not all(np.isfinite(float(cfg.look("M1", q, GM_ID=g, L=L1))) for q in ("GM_GDS", "ID_W", "GM_CGG", "CDD_W")):
+        g -= 1.0
+    return g
 
-    L0 by (6.52) with the first-pass feedback factor (`beta_over_max` beta_max) and current division `kappa` (default:
-    from the tables of the configuration, `first_pass_kappa`; the book's 0.7 is `BOOK_KAPPA`); wp2/wu1 by (6.38)
-    (Cdd1 = Cdd2) at the fu1 of the spec; and, where L0 meets its limit (and `with_current`), the lowest current of
-    Example 6.5 for an input pair of length L1. Arrays [i, j] run over L23[i], L45[j]; ID1 is NaN where L0 is below
-    its limit or there is no design.
-    """
+
+def length_scan(cfg: Config, s: Spec, L23, L45, L1: float, gm_id1: float | None = None, kappa=None,
+                beta_over_max: float = FIRST_PASS_BETA, passes: int = 6, calibrate: bool = False) -> dict:
+    """Example 6.4 over a grid of lengths, L2 = L3 = L23 and L4 = L5 = L45 as in the book, at the inversion level
+    `s.gm_id_cas` of all four devices. Arrays [i, j] run over L23[i], L45[j].
+
+    The book's design-time estimates: `L0_652`, (6.52) with the first-pass feedback factor (`beta_over_max` beta_max) and
+    current division `kappa` (default: from the tables of the configuration, `first_pass_kappa`; the book's 0.7 is
+    `BOOK_KAPPA`), and `fp2_book`, (6.38) with Cdd1 = Cdd2, with its ratio to fu1 in `ratio_book`.
+
+    The exact analysis (`loop_exact`): the input pair of length L1 at the inversion level `gm_id1` (default: the first
+    pass's, `provisional_gm_id1`) with the self-consistent design of Example 6.5 (the design curve with the self-loading
+    iterated) for every pair at once, and from it `L0` (with the low-frequency Miller effect of the input pair), `fp2`
+    (the fold node with all its conductances and the actual Cdd1), `ratio` = fp2/fu1, the current `ID1` and the
+    feedback factor `beta` of that design. NaN where the design has no solution. With `calibrate`, the pairs that meet
+    both limits get the noise factor of their own (`nu`, relative to `s.noise_scale`), found so that the small-signal
+    analysis of the pair's design has the specified noise: the current of the pairs is then the current at the specified
+    noise, with the noise of the cascodes and the true noise bandwidth that (6.53) leaves out."""
     L23, L45 = np.asarray(L23, dtype=float), np.asarray(L45, dtype=float)
     g = s.gm_id_cas
-    b2, b3, b4, b5 = (branch(cfg, "M2", g, L23), branch(cfg, "M3", g, L23), branch(cfg, "M4", g, L45),
-                      branch(cfg, "M5", g, L45))
-    if kappa is None:
-        kappa = first_pass_kappa(cfg, s, L23, L1)
-    kappa = np.broadcast_to(np.asarray(kappa, dtype=float), L23.shape)
-    beta = beta_over_max * s.beta_max
-    L0 = loop_gain_652(b2["gm_gds"][:, None], b3["gm_gds"][:, None], b4["gm_gds"][None, :], b5["gm_gds"][None, :],
-                       beta, kappa[:, None])
-    fp2 = fp2_638(g, b2, b3)
-    ratio = fp2 / s.fu1
-    ID1 = np.full(L0.shape, np.nan)
-    gm_id1 = np.full(L0.shape, np.nan)
-    if with_current:
-        gm_cas = {r: g for r in ROLES}
-        for i, j in zip(*np.nonzero(L0 >= s.L0_min)):
-            if ratio[i] < 0.2 * s.ratio_min:
-                continue  # no design with a pole this far below the loop's unity-gain frequency
-            o = optimize(cfg, s, L1, gm_cas, {"M2": L23[i], "M3": L23[i], "M4": L45[j], "M5": L45[j]},
-                         gm_id1=np.arange(5, 27.0001, 0.05), iterations=5)
-            if o["feasible"]:
-                ID1[i, j], gm_id1[i, j] = o["ID1"], o["gm_id1"]
-    return {"L23": L23, "L45": L45, "L0": L0, "fp2": fp2, "ratio": ratio[:, None] * np.ones(L0.shape), "ID1": ID1,
-            "gm_id1": gm_id1, "b": {"M2": b2, "M3": b3, "M4": b4, "M5": b5}, "fT3": b3["fT"], "beta": beta,
-            "kappa": kappa}
+    b2, b3, b4, b5 = (branch(cfg, r, g, L) for r, L in (("M2", L23), ("M3", L23), ("M4", L45), ("M5", L45)))
+    gm_id1 = provisional_gm_id1(cfg, L1) if gm_id1 is None else float(gm_id1)
+    # the book's estimates
+    kappa_book = first_pass_kappa(cfg, s, L23, L1, gm_id1) if kappa is None else kappa
+    kappa_book = np.broadcast_to(np.asarray(kappa_book, dtype=float), L23.shape)
+    L0_652 = loop_gain_652(b2["gm_gds"][:, None], b3["gm_gds"][:, None], b4["gm_gds"][None, :], b5["gm_gds"][None, :],
+                           beta_over_max * s.beta_max, kappa_book[:, None])
+    fp2_book = fp2_638(g, b2, b3)
+    # the exact analysis: every pair's design at once
+    in1 = input_pair(cfg, L1, gm_id1)
+    col = lambda b: {k: v[:, None] for k, v in b.items()}
+    row = lambda b: {k: v[None, :] for k, v in b.items()}
+    bb = {"M2": col(b2), "M3": col(b3), "M4": row(b4), "M5": row(b5)}
+    gm_cas = {r: g for r in ROLES}
+    pole = fold_pole(g, in1, gm_id1, col(b2), col(b3))[:, 0]  # per unit of current: the same for every ID1 (n_i,)
+    nu = np.full((len(L23), len(L45)), s.noise_scale)
+
+    def design():
+        cself = np.zeros(nu.shape)
+        for _ in range(passes):
+            curve = design_curve(s, gm_id1, in1, gm_cas, bb, cself, noise_scale=nu)
+            cself = curve["ID1"] * g * (bb["M3"]["cdd_gm"] + bb["M4"]["cdd_gm"])
+        p = per_current_devices(s, g, in1, bb, gm_id1, curve["ID1"], curve["Cgg1"])
+        return curve, p, loop_exact(*[p[r] for r in ALL_ROLES], curve["CF"], s.G * curve["CF"], s.FO * s.G * curve["CF"])
+
+    curve, p, e = design()
+    if calibrate:
+        both = np.isfinite(curve["ID1"]) & (e["L0"] >= s.L0_target) & (pole[:, None] >= s.ratio_min * s.fu1)
+        fn = np.logspace(6, 11, 5 * 20 + 1)
+        for _ in range(3):
+            for i, j in zip(*np.nonzero(both)):
+                q = {r: {k: float(v[i, j]) for k, v in p[r].items()} for r in ALL_ROLES}
+                CF = float(curve["CF"][i, j])
+                v = integrate_power(fn, noise_model(q, CF, s.G * CF, s.FO * s.G * CF, fn)["onoise"] ** 2)
+                nu[i, j] *= (v / s.vod_noise) ** 2
+            curve, p, e = design()
+    return {"L23": L23, "L45": L45, "L1": L1, "gm_id1": gm_id1, "L0": e["L0"], "fp2": pole, "ratio": pole[:, None] / s.fu1 * np.ones(e["L0"].shape),
+            "ID1": curve["ID1"], "beta": curve["beta"], "CF": curve["CF"], "kappa": e["kappa"], "nu": nu, "L0_652": L0_652, "fp2_book": fp2_book,
+            "ratio_book": fp2_book[:, None] / s.fu1 * np.ones(L0_652.shape), "kappa_first_pass": kappa_book, "beta_first_pass": beta_over_max * s.beta_max,
+            "fT3": b3["fT"], "b": {"M2": b2, "M3": b3, "M4": b4, "M5": b5}}
 
 
-def pick_lengths(scan: dict, s: Spec) -> dict:
-    """The pair of `length_scan` the book's requirements leave and the current decides: among the pairs
-    with L0 >= L0_min and wp2/wu1 >= ratio_min the lowest ID1. Where no pair has both, the pair with
-    the highest wp2/wu1 among those with L0 >= L0_min (what the device can do at best), and where none
-    has the L0, the one with the highest L0. `rule` says which."""
-    L0, ratio, ID1 = scan["L0"], scan["ratio"], scan["ID1"]
-    good = (L0 >= s.L0_min) & (ratio >= s.ratio_min) & np.isfinite(ID1)
-    if good.any():
-        rule, score = "meets both", np.where(good, -ID1, -np.inf)
-    elif (L0 >= s.L0_min).any():
-        rule, score = "best pole ratio at the L0 limit", np.where(L0 >= s.L0_min, ratio, -np.inf)
+def per_current_devices(s: Spec, g, in1: dict, bb: dict, gm_id1, ID1, Cgg1) -> dict:
+    """Small-signal parameters of the five devices of a design of drain current `ID1` of the input pair (M2 carries twice that
+    current), from the per-width and per-gm lookups: {role: {gm, gmb, gds, cgg, cgd, cbg, cdd, css, sth, sfl}}, the dicts
+    `loop_exact` and the small-signal model take. `bb` holds the lookups of M2 to M5 (`branch`), arrays that broadcast
+    against ID1 and `Cgg1`, `in1` those of the input pair (`input_pair`)."""
+    zero = 0.0 * ID1
+    kT4 = 4 * KB * s.T
+
+    def device(I, gm, gm_gds, jd, lk, gamma, gmb_gm=0.0, cgg=None, cgd=None, cdd=None, css=None):
+        W = I / jd
+        return {"gm": gm, "gmb": gm * gmb_gm, "gds": gm / gm_gds, "cgg": W * lk["cgg_w"] if cgg is None else cgg,
+                "cgd": W * lk["cgd_w"] if cgd is None else cgd, "cbg": W * lk["cbg_w"],
+                "cdd": W * lk["cdd_w"] if cdd is None else cdd, "css": W * lk["css_w"] if css is None else css,
+                "sth": kT4 * gamma * gm, "sfl": W * lk["sfl_w"]}
+
+    p = {"M1": device(ID1, gm_id1 * ID1, in1["gm_gds"], in1["jd"], {**in1, "cgg_w": 0.0, "cgd_w": 0.0, "css_w": 0.0}, in1["gamma"],
+                      cgg=Cgg1, cgd=Cgg1 * in1["cgd_cgg"], css=zero)}
+    p["M2"] = device(2 * ID1, 2 * g * ID1, bb["M2"]["gm_gds"], bb["M2"]["jd"], bb["M2"], bb["M2"]["gamma"])
+    p["M3"] = device(ID1, g * ID1, bb["M3"]["gm_gds"], bb["M3"]["jd"], bb["M3"], bb["M3"]["gamma"], bb["M3"]["gmb_gm"], cdd=g * ID1 * bb["M3"]["cdd_gm"])
+    p["M4"] = device(ID1, g * ID1, bb["M4"]["gm_gds"], bb["M4"]["jd"], bb["M4"], bb["M4"]["gamma"], bb["M4"]["gmb_gm"], cdd=g * ID1 * bb["M4"]["cdd_gm"])
+    p["M5"] = device(ID1, g * ID1, bb["M5"]["gm_gds"], bb["M5"]["jd"], bb["M5"], bb["M5"]["gamma"])
+    return p
+
+
+def fold_pole(g, in1: dict, gm_id1, b2: dict, b3: dict):
+    """The pole of the fold node, Hz, for the input pair at `gm_id1`: (gm3 + gmb3 + gds3 + gds1 + gds2)/(2 pi (Cdd1 + Css3 +
+    Cdd2)) per unit of ID1 (the pole does not depend on the current). With `b2`, `b3` of any shape."""
+    offered = g * (1 + b3["gmb_gm"] + 1 / b3["gm_gds"])
+    leaked = gm_id1 / in1["gm_gds"] + 2 * g / b2["gm_gds"]
+    cap = in1["cdd_w"] / in1["jd"] + b3["css_w"] / b3["jd"] + 2 * b2["cdd_w"] / b2["jd"]
+    return (offered + leaked) / cap / (2 * math.pi)
+
+
+def pick_lengths(scan: dict, s: Spec, flow: str = "exact") -> dict:
+    """The pair of lengths of `length_scan` that the requirements leave.
+
+    flow "exact" (the exact analysis): L0 at least `s.L0_target` and wp2/wu1 at least `s.ratio_min`, and among the pairs that
+    meet both the least current (the scan's, at the specified noise when it was calibrated). flow "book" (the book's closed
+    forms): L0 by (6.52) at least `s.L0_min`, wp2/wu1 by (6.38) with Cdd1 = Cdd2 at least `s.ratio_min`, and among the pairs
+    that meet both the least current. Where no pair meets both, the pair with the highest pole ratio among those with the
+    L0 (the best the device can do), and where none has the L0, the highest L0. `rule` says which."""
+    if flow == "exact":
+        L0, ratio, target = scan["L0"], scan["ratio"], s.L0_target
     else:
-        rule, score = "highest L0", L0
+        L0, ratio, target = scan["L0_652"], scan["ratio_book"], s.L0_min
+    ID1 = scan["ID1"]
+    have_L0 = (L0 >= target) & (np.isfinite(ID1) if flow == "exact" else True)  # the closed forms need no design of the input pair
+    good = have_L0 & (ratio >= s.ratio_min)
+    if good.any():
+        rule, score = "meets both", np.where(good, -np.where(np.isfinite(ID1), ID1, 1e3), -np.inf)
+    elif have_L0.any():
+        rule, score = "best pole ratio at the L0 limit", np.where(have_L0, ratio, -np.inf)
+    else:
+        rule, score = "highest L0", np.where(np.isfinite(L0), L0, -np.inf)
     i, j = np.unravel_index(int(np.argmax(score)), score.shape)
-    return {"i": int(i), "j": int(j), "L23": float(scan["L23"][i]), "L45": float(scan["L45"][j]), "rule": rule,
-            "L0": float(L0[i, j]), "fp2": float(scan["fp2"][i]), "ratio": float(ratio[i, j]), "ID1": float(ID1[i, j]),
-            "fT3": float(scan["fT3"][i]), "kappa": float(scan["kappa"][i]), "beta": float(scan["beta"]),
-            "gm_id1": float(scan["gm_id1"][i, j])}
+    return {"i": int(i), "j": int(j), "L23": float(scan["L23"][i]), "L45": float(scan["L45"][j]), "rule": rule, "flow": flow,
+            "L0": float(scan["L0"][i, j]), "L0_652": float(scan["L0_652"][i, j]), "fp2": float(scan["fp2"][i]), "fp2_book": float(scan["fp2_book"][i]),
+            "ratio": float(scan["ratio"][i, j]), "ratio_book": float(scan["ratio_book"][i, j]), "ID1": float(ID1[i, j]), "nu": float(scan["nu"][i, j]),
+            "fT3": float(scan["fT3"][i]), "kappa": float(scan["kappa"][i, j]), "kappa_first_pass": float(scan["kappa_first_pass"][i]),
+            "beta": float(scan["beta"][i, j]), "beta_first_pass": float(scan["beta_first_pass"]), "gm_id1": float(scan["gm_id1"])}
+
+
+def stack_choice(cfg: Config, s: Spec, L1: float, flow: str = "exact", kappa=None, gm_id1: float | None = None, lengths=None,
+                 rounds: int = 4, calibrate: bool = True) -> tuple:
+    """The lengths of the output branch for an input pair of length L1: the scan and the pick of Example 6.4, repeated
+    with the input pair at the inversion level that Example 6.5 finds for the pair picked, until the two agree (the pole
+    and the loop gain of the exact analysis depend on the input pair, which depends on the lengths: a fixed point that
+    the second round reaches to within 0.3 S/A). With `calibrate` (and the exact flow) the scan's currents are those at the
+    specified noise (`length_scan`). Returns (scan, pick, opt) with `opt` the self-consistent design of the picked stack at
+    the noise factor of its pair (None where there is none); the numbers of `pick` (L0, fp2, ratio, ID1, gm_id1, beta) are those of
+    that design, evaluated by the exact analysis, the ones of the last scan otherwise (`first_scan`: those of the first
+    pass, the design-time estimate before the input pair is known)."""
+    lengths = length_grid(cfg) if lengths is None else lengths
+    g1 = provisional_gm_id1(cfg, L1) if gm_id1 is None else gm_id1
+    first = None
+    for _ in range(rounds):
+        scan = length_scan(cfg, s, lengths, lengths, L1, gm_id1=g1, kappa=kappa, calibrate=calibrate and flow == "exact")
+        if not np.isfinite(scan["ID1"]).any():  # no design at this inversion level of the input pair: the one of the least current
+            g_edge = edge_gm_id1(cfg, s, L1)
+            if g_edge is not None:
+                g1 = g_edge
+                scan = length_scan(cfg, s, lengths, lengths, L1, gm_id1=g1, kappa=kappa, calibrate=calibrate and flow == "exact")
+        pick = pick_lengths(scan, s, flow)
+        first = first or pick
+        gm_id_cas, Lcas = stack(s, pick["L23"], pick["L45"])
+        s_pair = dataclasses.replace(s, noise_scale=pick["nu"])
+        opt = optimize(cfg, s_pair, L1, gm_id_cas, Lcas, iterations=12)
+        if not opt["feasible"] or abs(opt["gm_id1"] - g1) < 0.3:
+            break
+        g1 = opt["gm_id1"]
+    pick["first_scan"] = {k: first[k] for k in ("L23", "L45", "L0", "fp2", "ratio", "ID1", "gm_id1", "L0_652", "ratio_book", "kappa_first_pass")}
+    if not opt["feasible"]:
+        return scan, pick, None
+    d = size(cfg, s_pair, opt, gm_id_cas, Lcas)
+    q = predict(cfg, s_pair, d)
+    pick.update(L0=q["L0"], fp2=q["fp2"], ratio=q["ratio"], ID1=opt["ID1"], gm_id1=opt["gm_id1"], beta=q["beta"], kappa=q["kappa"],
+                L0_652=q["L0_652"])
+    return scan, pick, opt
 
 
 # --- the sized circuit: Example 6.6 ---------------------------------------------------------------------
@@ -541,7 +698,7 @@ def predict(cfg: Config, s: Spec, d: dict) -> dict:
         gm = x["gm"]
         p[role] = {
             "id": x["ID"], "gm": gm, "gds": gm / get("GM_GDS"), "gmb": gm * get("GMB_GM"), "vdsat": get("VDSAT"),
-            "cgg": W * get("CGG_W"), "cgd": W * get("CGD_W"), "cgs": W * get("CGS_W"), "cdd": W * get("CDD_W"),
+            "cgg": W * get("CGG_W"), "cgd": W * get("CGD_W"), "cgs": W * get("CGS_W"), "cbg": W * get("CBG_W"), "cdd": W * get("CDD_W"),
             "css": W * get("CSS_W"), "sth": W * get("STH_W"), "sfl": W * get("SFL_W"),
             "vgs": x["VGS"], "vds": x["VDS"], "vth": get("VT"), "fT": get("GM_CGG") / (2 * math.pi),
             "gamma": get("STH_GM") / (4 * KB * cfg.device(role, corner, temperature).TEMP),
@@ -568,27 +725,67 @@ def alpha_by_gm(gamma1, gamma2, gamma5, gm1, gm2, gm5):
     return 2 * (gamma1 + gamma5 * gm5 / gm1 + gamma2 * gm2 / gm1)
 
 
+def loop_exact(p1: dict, p2: dict, p3: dict, p4: dict, p5: dict, CF, CS, CL) -> dict:
+    """The loop of the folded cascode from the small-signal parameters of its devices and the capacitors, by nodal analysis
+    of the half circuit in differential mode: the tail is a virtual ground, the gates of M2 to M5 are at AC ground, the
+    input gate is driven through the capacitive network. Each `p` is a dict with gm, gmb, gds, cgg, cgd, cdd, css (numbers
+    or arrays of one shape; gmb only matters for M3 and M4); the capacitors CF, CS, CL are in the same units.
+
+    Low frequency (the loop's plateau, the output node open): M3 offers the conductance G3 = gm3 + gmb3 + gds3 to the
+    current of M1 and M1 and M2 leak gds12 = gds1 + gds2, so kappa = G3/(G3 + gds12); the conductance at the output is that
+    of the two branches, 1/Ro = gds3 gds12/(gds12 + gds3 + gm3 + gmb3) + gds4 gds5/(gds4 + gds5 + gm4 + gmb4), and the gain
+    from the input gate is A0 = gm1 kappa Ro. The feedback factor is that of the capacitive divider CF/(CF + CS + Cin)
+    with the input capacitance Cin = Cgg1 + Cgd1 |gain from the gate to the fold node|, and that gain is not the same at the
+    two ends of the loop: A0 (gds3 + 1/Ro4)/G3 at low frequency (the fold node follows the high gain of the OTA), only
+    gm1/(G3 + gds12) at the crossover, where the output is held by the load capacitance. So the loop gain of the plateau is
+    L0 = beta_lf A0 with beta_lf < beta, the feedback factor at the crossover, which sets the unity-gain frequency
+    wu1 = beta kappa gm1/CLtot with CLtot = CL + (1 - beta) CF + Cdd3 + Cdd4, and the pole of the fold node is
+    wp2 = (G3 + gds12)/(Cdd1 + Css3 + Cdd2)."""
+    G3 = p3["gm"] + p3["gmb"]
+    G4 = p4["gm"] + p4["gmb"]
+    gds12 = p1["gds"] + p2["gds"]
+    gx = G3 + p3["gds"] + gds12
+    kappa = (G3 + p3["gds"]) / gx
+    g_up = p3["gds"] * gds12 / (gds12 + p3["gds"] + G3)
+    g_dn = p4["gds"] * p5["gds"] / (p4["gds"] + p5["gds"] + G4)
+    A0 = p1["gm"] * kappa / (g_up + g_dn)
+    ax_hf = p1["gm"] / gx
+    ax_lf = A0 * (p3["gds"] + g_dn) / (G3 + p3["gds"])
+    cin = p1["cgg"] + p1["cgd"] * ax_hf
+    cin_lf = p1["cgg"] + p1["cgd"] * ax_lf
+    beta = CF / (CF + CS + cin)
+    beta_lf = CF / (CF + CS + cin_lf)
+    cself = p3["cdd"] + p4["cdd"]
+    cload = CL + (1 - beta) * CF
+    cltot = cload + cself
+    wu1 = beta * kappa * p1["gm"] / cltot
+    wp2 = gx / (p1["cdd"] + p3["css"] + p2["cdd"])
+    return {"kappa": kappa, "Ro": 1 / (g_up + g_dn), "A0": A0, "Ax_hf": ax_hf, "Ax_lf": ax_lf, "Cin": cin, "Cin_lf": cin_lf, "beta": beta,
+            "beta_lf": beta_lf, "L0": beta_lf * A0, "cself": cself, "rself": cself / cload, "cltot": cltot, "fu1": wu1 / (2 * math.pi),
+            "fp2": wp2 / (2 * math.pi), "ratio": wp2 / wu1}
+
+
 def loop_quantities(s: Spec, d: dict, p1: dict, p2: dict, p3: dict, p4: dict, p5: dict) -> dict:
     """The loop quantities of Section 6.2 from the small-signal parameters of the five devices
     (dicts with gm, gds, gmb, cgg, cgd, cdd, css; from the lookups or from ngspice's operating point),
-    the capacitors of `d` and the spec."""
-    kappa = (p3["gm"] + p3["gmb"]) / (p3["gm"] + p3["gmb"] + p1["gds"] + p2["gds"])  # (6.43), first line
-    cin = p1["cgg"] + p1["cgd"] * p1["gm"] / p3["gm"]  # (6.47)
-    beta = d["CF"] / (d["CF"] + d["CS"] + cin)  # (6.46)
-    ro_inv = p4["gds"] / (1 + p4["gm"] / p5["gds"]) + p3["gds"] / (1 + p3["gm"] / (p1["gds"] + p2["gds"]))  # (6.51)
-    L0 = beta * kappa * p1["gm"] / ro_inv  # (6.50)
-    cself = p3["cdd"] + p4["cdd"]
-    cltot = (d["CL"] + (1 - beta) * d["CF"]) + cself  # (6.44)
-    wu1 = beta * kappa * p1["gm"] / cltot  # (6.42)
-    wp2 = (p3["gm"] + p3["gmb"]) / (p1["cdd"] + p3["css"] + p2["cdd"])  # (6.38) with the actual Cdd1
-    ratio = wp2 / wu1
-    Q, x, pm = pole_ratio_metrics(ratio)
-    return {"kappa": kappa, "kappa_book": 1 / (1 + p1["gds"] / p3["gm"] + 2 * p2["gds"] / p2["gm"]), "Cin": cin,
-            "beta": beta, "Ro": 1 / ro_inv, "L0": L0, "cself": cself, "rself": cself / (d["CL"] + (1 - beta) * d["CF"]),
-            "cltot": cltot, "fu1": wu1 / (2 * math.pi), "fp2": wp2 / (2 * math.pi), "ratio": ratio, "Q": float(Q),
-            "fu_over_fu1": float(x), "pm": float(pm), "fu": float(x) * wu1 / (2 * math.pi),
-            "ts_model": settling_two_pole(ratio, s.ed) / wu1,
-            "L0_652": loop_gain_652(*(p["gm"] / p["gds"] for p in (p2, p3, p4, p5)), beta, kappa)}
+    the capacitors of `d` and the spec: the exact analysis (`loop_exact`, with the unity-gain frequency and the phase
+    margin of the two-pole loop of Table 6.4) and, apart, the book's closed forms with the same parameters:
+    (6.43) `kappa_book`, (6.47) and (6.46) `Cin_book`, `beta_book`, (6.50) with (6.51) `L0_650`, (6.52) `L0_652`,
+    (6.42) `fu1_book` and (6.38) `fp2_638`."""
+    e = loop_exact(p1, p2, p3, p4, p5, d["CF"], d["CS"], d["CL"])
+    Q, x, pm = pole_ratio_metrics(e["ratio"])
+    G3 = p3["gm"] + p3["gmb"]
+    kappa_b = G3 / (G3 + p1["gds"] + p2["gds"])  # (6.43), first line
+    cin_b = p1["cgg"] + p1["cgd"] * p1["gm"] / p3["gm"]  # (6.47)
+    beta_b = d["CF"] / (d["CF"] + d["CS"] + cin_b)  # (6.46)
+    ro_inv_b = p4["gds"] / (1 + p4["gm"] / p5["gds"]) + p3["gds"] / (1 + p3["gm"] / (p1["gds"] + p2["gds"]))  # (6.51)
+    cltot_b = d["CL"] + (1 - beta_b) * d["CF"] + e["cself"]  # (6.44)
+    wp2_b = G3 / (p1["cdd"] + p3["css"] + p2["cdd"])  # (6.38) with the actual Cdd1
+    return {**e, "Q": float(Q), "fu_over_fu1": float(x), "pm": float(pm), "fu": float(x) * e["fu1"],
+            "ts_model": settling_two_pole(e["ratio"], s.ed) / (2 * math.pi * e["fu1"]),
+            "kappa_book": kappa_b, "Cin_book": cin_b, "beta_book": beta_b, "L0_650": beta_b * kappa_b * p1["gm"] / ro_inv_b,
+            "fu1_book": beta_b * kappa_b * p1["gm"] / cltot_b / (2 * math.pi), "fp2_638": wp2_b / (2 * math.pi),
+            "L0_652": loop_gain_652(*(p["gm"] / p["gds"] for p in (p2, p3, p4, p5)), beta_b, kappa_b)}
 
 
 # --- the chain of the three examples ------------------------------------------------------------------------
@@ -605,31 +802,201 @@ def length_grid(cfg: Config) -> np.ndarray:
     return lengths[lengths <= GRID_MAX_L * (1 + 1e-9)]
 
 
-def choose(cfg: Config = CHOSEN, s: Spec | None = None, kappa=None, L1: float | None = None) -> dict:
-    """Examples 6.4 to 6.6 for one configuration: the lengths of the output branch (the scan and pick of 6.4), the
-    input pair (the length of `M1_LENGTHS` with the least current unless L1 is given; the self-loading iteration of 6.5)
-    and the sizes (6.6). `kappa` is the first-pass current division of the scan (default: from the tables).
+def model_noise(cfg: Config, s: Spec, d: dict) -> float:
+    """Integrated differential output noise (V rms, from 1 MHz) of the sized design `d` by the small-signal analysis."""
+    p = predict(cfg, s, d)["devices"]
+    fn = np.logspace(6, 11, 5 * 40 + 1)
+    return integrate_power(fn, noise_model(p, d["CF"], d["CS"], d["CL"], fn)["onoise"] ** 2)
 
-    The scan of 6.4 needs the input pair's length for its current, and 6.5's length depends on the stack: the scan starts
-    at the shortest length and is repeated at the length found until the two agree (a fixed point, reached in one repeat
-    at most for these circuits)."""
-    s = s or Spec()
-    lengths = length_grid(cfg)
+
+def choose(cfg: Config = CHOSEN, s: Spec | None = None, flow: str = "exact", kappa=None, L1: float | None = None,
+           calibrate: bool = True) -> dict:
+    """Examples 6.4 to 6.6 for one configuration: the lengths of the output branch (the scan and pick of 6.4, `flow` as in
+    `pick_lengths`), the input pair (the length of `M1_LENGTHS` with the least current unless L1 is given; the
+    self-loading iteration of 6.5) and the sizes (6.6). `kappa` is the first-pass current division of the book's flow
+    (default: from the tables).
+
+    The scan of 6.4 needs the input pair's length and inversion level, and 6.5's length depends on the stack: the scan
+    starts at the shortest length and is repeated at the length found until the two agree (a fixed point, reached in one
+    repeat at most for these circuits). With `calibrate` the noise factor of the design curve (`Spec.noise_scale`) is
+    adjusted until the small-signal analysis of the sized circuit has the specified noise (`Spec.vod_noise`): the noise
+    equation (6.53) with (6.54) counts M1, M2 and M5 only and takes the noise bandwidth of a single-pole loop, so its design
+    differs from the specified noise by a few percent. In the exact flow the scan has it for every pair, in the final design it
+    is fine-tuned. The result carries the spec used (`spec`) and the history of the adjustment (`calibration`: the scale and
+    the analysis's noise of each pass)."""
+    s0 = s or Spec()
     guess = float(cfg.device("M1").L[0]) if L1 is None else L1
+    g1 = None
     for _ in range(5):
-        scan = length_scan(cfg, s, lengths, lengths, guess, kappa=kappa)
-        pick = pick_lengths(scan, s)
-        gm_id_cas, Lcas = stack(s, pick["L23"], pick["L45"])
-        by_L1 = {x: optimize(cfg, s, x, gm_id_cas, Lcas, iterations=40) for x in M1_LENGTHS}
+        scan, pick, _ = stack_choice(cfg, s0, guess, flow, kappa, g1, calibrate=calibrate)
+        gm_id_cas, Lcas = stack(s0, pick["L23"], pick["L45"])
+        s_pair = dataclasses.replace(s0, noise_scale=pick["nu"])
+        by_L1 = {x: optimize(cfg, s_pair, x, gm_id_cas, Lcas, iterations=40) for x in M1_LENGTHS}
         feasible = {x: o for x, o in by_L1.items() if o["feasible"]}
         best = L1 if L1 is not None else min(feasible, key=lambda x: feasible[x]["ID1"])
         if L1 is not None or best == guess:
             break
-        guess = best
+        guess, g1 = best, by_L1[best]["gm_id1"]
     L1 = best
-    opt = by_L1[L1] if L1 in by_L1 else optimize(cfg, s, L1, gm_id_cas, Lcas, iterations=40)
+    scale, history = pick["nu"], []
+    for _ in range(5):
+        s = dataclasses.replace(s0, noise_scale=scale)
+        opt = optimize(cfg, s, L1, gm_id_cas, Lcas, iterations=40)
+        design = size(cfg, s, opt, gm_id_cas, Lcas)
+        noise = model_noise(cfg, s, design)
+        history.append({"scale": scale, "noise": noise})
+        new = scale * (noise / s0.vod_noise) ** 2
+        if not calibrate or abs(new / scale - 1) < 0.004:
+            break
+        scale = new
     return {"cfg": cfg, "spec": s, "scan": scan, "pick": pick, "gm_id_cas": gm_id_cas, "Lcas": Lcas, "by_L1": by_L1,
-            "L1": L1, "opt": opt, "design": size(cfg, s, opt, gm_id_cas, Lcas)}
+            "L1": L1, "opt": opt, "design": design, "flow": flow, "calibration": history}
+
+
+# --- the small-signal circuit: nodal analysis of the sized OTA ----------------------------------------------------------
+#
+# The half circuit in differential mode (the tail is a virtual ground, the gates of M2 to M5 are at AC ground) with
+# the capacitive network around it: four nodes, the gate of the input pair `g`, the fold node `x`, the output `o` and the
+# node `y` between M4 and M5, with the conductances and the capacitances that the lookups give at the sizes of the design
+# (gm, gmb, gds, Cgg, Cgd, Cdd, Css of each device). The caps of a device: gate to source and bulk Cgg - Cgd, gate to drain
+# Cgd (only M1's matters, the other gates are at AC ground), drain Cdd - Cgd and source Css - Cgs to the bulk; the gate
+# and source terms of M2 to M5 are lumped in their Cdd and Css. The loop gain is measured as ngspice's bench does it
+# (Middlebrook's double injection at CF), the step response is the closed loop's, and the noise of each device is its
+# channel current source (the tables' STH and SFL) with the transfer function to the output.
+
+PARTITION_D = 0.39  # share of the intrinsic gate charge that the drain terminal carries in saturation (Ward and Dutton's
+#                     40/60 split; PSP's own capacitance matrix gives 0.33 to 0.40 for the devices of these designs)
+SOURCE_TO_DRAIN = 1.12  # the drain charge's dependence on the source voltage over its dependence on the gate voltage
+#                         (the extra 12 %: the bulk's share; 1.09 to 1.16 in PSP's matrix)
+
+
+def transcapacitance(q: dict) -> float:
+    """The drain charge's dependence on the gate voltage, in farad, of a device in saturation from the tables: the
+    intrinsic gate capacitance Cgg - 2 Cgd (the overlaps are the tables' Cgd on each side, the intrinsic Cgd of a device in
+    saturation is nil) less the bulk's Cbg, times the drain's share of the charge. The tables hold the symmetric
+    capacitances only (Cgg, Cgs, Cgd, Cdd, Css, Cbg), but the matrix of the model is not symmetric: the drain current
+    responds to the gate and to the source through this capacitance, which the nodal model adds."""
+    return PARTITION_D * max(q["cgg"] - 2 * q["cgd"] - q["cbg"], 0.0)
+
+
+def _conductance_capacitance(p: dict, CF, CS, CL, loop_open: bool = False):
+    """G and C (4 x 4, or 5 x 5 with the node `a` on the output side of CF when `loop_open`) of the half circuit."""
+    g1, g2, g3, g4, g5 = (p[r] for r in ALL_ROLES)
+    n = 5 if loop_open else 4
+    G3, G4 = g3["gm"] + g3["gmb"], g4["gm"] + g4["gmb"]
+    G, C = np.zeros((n, n)), np.zeros((n, n))
+    G[1, 0] += g1["gm"]                                           # M1: gm1 vg + gds1 vx leave the fold node
+    G[1, 1] += g1["gds"] + g2["gds"] + G3 + g3["gds"]             # with M2's gds and M3's source current (gm3 + gmb3 + gds3) vx
+    G[1, 2] -= g3["gds"]
+    G[2, 1] -= G3 + g3["gds"]                                     # M3's current enters the output
+    G[2, 2] += g3["gds"] + g4["gds"]
+    G[2, 3] -= G4 + g4["gds"]                                     # M4 takes it on to the node y
+    G[3, 2] -= g4["gds"]
+    G[3, 3] += G4 + g4["gds"] + g5["gds"]
+
+    def cap(i, j, value):
+        C[i, i] += value
+        if j is not None:
+            C[j, j] += value
+            C[i, j] -= value
+            C[j, i] -= value
+
+    cap(0, None, g1["cgg"] - g1["cgd"] + CS)
+    cap(0, 1, g1["cgd"])
+    C[1, 0] -= transcapacitance(g1)                               # M1's drain current also follows the gate through its channel charge
+    C[2, 1] += SOURCE_TO_DRAIN * transcapacitance(g3)            # M3 and M4: the drain current follows the source voltage
+    C[2, 3] += SOURCE_TO_DRAIN * transcapacitance(g4)
+    cap(1, None, g1["cdd"] - g1["cgd"] + g2["cdd"] + g3["css"])
+    cap(2, None, g3["cdd"] + g4["cdd"] + CL)
+    cap(3, None, g4["css"] + g5["cdd"])
+    cap(4 if loop_open else 0, 2, CF)
+    return G, C
+
+
+def loop_gain_model(p: dict, CF, CS, CL, freq) -> np.ndarray:
+    """The loop gain T(f) of the small-signal circuit by Middlebrook's double injection at CF, as `simulate_loop_gain` does
+    it in ngspice: T = (Tv Ti - 1)/(Tv + Ti + 2) with the voltage-injection ratio Tv = -V(a)/V(g) and the current-injection
+    ratio Ti = (1 - ir)/ir of the loop opened between the output side of CF (a) and the gate (g)."""
+    G, C = _conductance_capacitance(p, CF, CS, CL, loop_open=True)
+    freq = np.asarray(freq, dtype=float)
+    Y = G[None] + 2j * np.pi * freq[:, None, None] * C[None]
+    n = 5
+    M = np.zeros((len(freq), n + 1, n + 1), dtype=complex)
+    M[:, :n, :n] = Y
+    M[:, 4, n] += 1     # the source VPA carries ir from a to g
+    M[:, 0, n] -= 1
+    M[:, n, 4] += 1     # v(a) - v(g) = injected voltage
+    M[:, n, 0] -= 1
+    rhs = np.zeros((len(freq), n + 1), dtype=complex)
+    rhs[:, n] = 1
+    sol = np.linalg.solve(M, rhs[..., None])[..., 0]
+    tv = -sol[:, 4] / sol[:, 0]
+    rhs[:] = 0
+    rhs[:, 4] = 1
+    sol = np.linalg.solve(M, rhs[..., None])[..., 0]
+    ir = sol[:, n]
+    return loop_gain(tv, (1 - ir) / ir)
+
+
+def step_model(p: dict, CF, CS, CL, t) -> np.ndarray:
+    """Output of the half circuit (V per V of input) to a step of its input, which reaches the gate through CS: the closed
+    loop's response, from the state space C x' = -G x - G K u, v = x + K u, K = C^-1 b (b: the input's coupling CS to the
+    gate)."""
+    G, C = _conductance_capacitance(p, CF, CS, CL)
+    Ci = np.linalg.inv(C)
+    b = np.zeros(4)
+    b[0] = CS
+    K = Ci @ b
+    system = signal.lti(-Ci @ G, (-Ci @ G @ K).reshape(-1, 1), np.array([[0.0, 0.0, 1.0, 0.0]]), [[K[2]]])
+    return system.step(T=np.asarray(t, dtype=float))[1]
+
+
+NOISE_SOURCES = {"M1": ("x", None), "M2": ("x", None), "M3": ("x", "o"), "M4": ("o", "y"), "M5": ("y", None)}
+
+
+def noise_model(p: dict, CF, CS, CL, freq, fmin: float = 1e6) -> dict:
+    """The differential output noise of the small-signal circuit: the channel current of each device (thermal density
+    `sth`, flicker `sfl`/f, from the lookups) times its transfer function to the output, both halves in power. Returns
+    the frequency vector, the density (V/sqrt(Hz)) and `by_device`: the density of each device's pair."""
+    G, C = _conductance_capacitance(p, CF, CS, CL)
+    freq = np.asarray(freq, dtype=float)
+    Y = G[None] + 2j * np.pi * freq[:, None, None] * C[None]
+    z = np.linalg.inv(Y)[:, 2, :]  # output voltage per unit current injected at each node
+    index = {"x": 1, "o": 2, "y": 3}
+    by_device, thermal, flicker = {}, {}, {}
+    for role, (a, b) in NOISE_SOURCES.items():
+        h2 = 2 * np.abs(z[:, index[a]] - (z[:, index[b]] if b else 0)) ** 2
+        thermal[role], flicker[role] = h2 * p[role]["sth"], h2 * p[role]["sfl"] / freq
+        by_device[role] = thermal[role] + flicker[role]
+    total = sum(by_device.values())
+    return {"f": freq, "onoise": np.sqrt(total), "by_device": {k: np.sqrt(v) for k, v in by_device.items()},
+            "power_by_device": by_device, "power_thermal": thermal, "power_flicker": flicker}
+
+
+def integrate_power(f, power, fmin: float = 1e6) -> float:
+    """rms value (V) of a noise power density in V^2/Hz above fmin, trapezoid on the points like `integrate_noise`."""
+    _, running = integrate_noise(f, np.sqrt(power), fmin)
+    return float(running[-1])
+
+
+def analyze(s: Spec, d: dict, p: dict, points: int = 40) -> dict:
+    """The small-signal analysis of a sized design (`d` from `size`, `p` = `predict(...)["devices"]`): the loop gain's plateau,
+    unity-gain frequency and phase margin as ngspice's bench measures them, the settling time of the step response, and the
+    integrated output noise from 1 MHz, with the contribution of each device. Same grids as the ngspice runs."""
+    CF, CS, CL = d["CF"], d["CS"], d["CL"]
+    f = np.logspace(3, 11, 8 * points + 1)
+    T = loop_gain_model(p, CF, CS, CL, f)
+    fu, pm = unity_crossing(f, T)
+    t = np.arange(0, 30e-9, 5e-12)
+    y = -step_model(p, CF, CS, CL, t)
+    r = settling_time(t, y, 0.0, s.ed)
+    fn = np.logspace(6, 11, 5 * points + 1)
+    nz = noise_model(p, CF, CS, CL, fn)
+    return {"f": f, "T": T, "T0": float(np.max(np.abs(T))), "fu": fu, "pm": pm, "t": t, "step": y, "ts": r["ts"], "final": r["final"],
+            "fn": fn, "onoise": nz["onoise"], "noise": integrate_power(fn, nz["onoise"] ** 2),
+            "noise_by_device": {k: integrate_power(fn, v) for k, v in nz["power_by_device"].items()},
+            "thermal_by_device": {k: integrate_power(fn, v) for k, v in nz["power_thermal"].items()},
+            "flicker_by_device": {k: integrate_power(fn, v) for k, v in nz["power_flicker"].items()}}
 
 
 # --- ngspice: the sized OTA in its capacitive feedback network ------------------------------------------
@@ -868,26 +1235,7 @@ def simulate_noise_sources(name: str, cfg: Config, d: dict, corner: str = "tt", 
     return {"total": res["onoise_total"], "by_source": {k: math.sqrt(v) for k, v in power.items()}}
 
 
-def thermal_by_transfer(name: str, cfg: Config, d: dict, p: dict, corner: str = "tt", temperature: int = 27,
-                        points: int = 40, fstart: float = 1e6, fstop: float = 1e11) -> dict:
-    """The thermal noise of each device from the tables: the drain-current noise density of the lookups (`p["devices"]
-    [role]["sth"]`, from `predict`) times the squared magnitude of the simulated transfer function from a current source
-    across the device's channel to the differential output, integrated like ngspice's noise analysis. Returns {role: V rms}
-    for the pair of the role (a and b sides)."""
-    rail23, rail45 = ("vdd", "0") if cfg.n_input else ("0", "vdd")
-    nodes = {"M1": ("xa", "tail"), "M2": ("xa", rail23), "M3": ("outp", "xa"), "M4": ("outp", "ya"), "M5": ("ya", rail45)}
-    out = {}
-    for role, (drain, source) in nodes.items():
-        run = f"{name}_{role.lower()}"
-        deck = [f"* folded-cascode OTA: transfer from the channel noise of {role}",
-                *circuit(cfg, d, drive="DC 0 AC 0", corner=corner, temperature=temperature),
-                f"ITEST {drain} {source} DC 0 AC 1", ".control", "op", f"ac dec {points} {fstart:g} {fstop:g}",
-                f"write {run}.raw v(outp) v(outm)", ".endc", ".end"]
-        raw = spice.run(run, deck).raw(f"{run}.raw")
-        f = raw["frequency"].real
-        s2 = np.abs(raw["v(outp)"] - raw["v(outm)"]) ** 2 * p["devices"][role]["sth"]
-        out[role] = math.sqrt(2 * np.sum(0.5 * (s2[1:] + s2[:-1]) * np.diff(f)))
-    return out
+
 
 
 def plain_ticks(ax, axis: str, ticks) -> None:

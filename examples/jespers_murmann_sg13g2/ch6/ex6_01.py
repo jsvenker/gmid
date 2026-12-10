@@ -179,7 +179,7 @@ def main():
             id_min.append(np.nan if m is None else ota.noise_current_factor(mos, length, m["gm_id"], fu, m["K"]))
         ax2.semilogy(fu_axis / 1e9, np.array(id_min) * 1e3, style, color=color, label=name)
     ax1.axvline(GM_ID_BOOK, color="gray", linestyle=":", linewidth=1)
-    ax1.text(GM_ID_BOOK + 0.2, 23, "book's optimum", rotation=90, color="gray", va="top", fontsize=8)
+    ax1.text(GM_ID_BOOK - 0.2, 17, "book's optimum", rotation=90, color="gray", ha="right", va="top", fontsize=8)
     ax1.set_xlabel(r"$g_m/I_D$ (S/A)")
     ax1.set_ylabel(f"$I_D$ for {ota.FU / 1e9:g} GHz and {ota.VN * 1e6:g} µV (mA)")
     ax1.set_xlim(3, 28)

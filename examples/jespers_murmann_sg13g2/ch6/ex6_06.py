@@ -4,8 +4,13 @@ Book: complete the sizing of the folded-cascode OTA from the final point of Exam
 through the current densities and (6.44), then validate loop gain, settling and noise in SPICE. (65 nm: M1 119/0.2, M2 129/0.4,
 M3 64.5/0.4, M4, M5 142/0.4 um; CF = 224 fF, CS = 448 fF, CL = 224 fF; L0 = 38.9 dB (88), fu = 207.93 MHz, PM = 81.11 deg,
 ts = 4.39 ns, integrated output noise 396.8 uV.)
+
+The lookups' prediction of the sized circuit is the small-signal analysis of `_folded_cascode` (nodal analysis of the half circuit
+with the conductances and capacitances of the tables: loop gain by Middlebrook's injection, step response, noise by device);
+the book's closed forms (6.50) to (6.54), the two-pole results of Tables 6.4 and 6.5 are shown beside it as the book's formulas.
 """
 
+import dataclasses
 import math
 
 import numpy as np
@@ -19,8 +24,10 @@ BOOK = {"sizes": {"M1": (119.0, 0.2), "M2": (129.0, 0.4), "M3": (64.5, 0.4), "M4
         "CF": 224e-15, "CS": 448e-15, "CL": 224e-15, "L0": 88.0, "L0_db": 38.9, "fu": 207.93e6, "pm": 81.11,
         "ts": 4.39e-9, "vn": 396.8e-6, "step": 19.78e-3, "ID1": 163e-6, "gm_id1": 18.7, "fT1": 2.5e9, "alpha": 4.2}
 DEVICE_ROWS = ("M1", "M2", "M3", "M4", "M5")
-LITERAL = f"book-literal first-pass κ = {fc.BOOK_KAPPA:g}"
+CLOSED = "the book's closed forms, κ from the tables"
+LITERAL = f"the book's closed forms, κ = {fc.BOOK_KAPPA:g}"
 STANDARD = "all devices standard (this design)"
+MARGIN = "loop sized for the settling specification in the analysis"
 
 
 def draw_stack(ax, cfg, d, tail):
@@ -56,10 +63,6 @@ def draw_stack(ax, cfg, d, tail):
     ax.legend(loc="upper left", fontsize=8, frameon=False)
 
 
-def two_pole_magnitude(f, L0, fp1, fp2):
-    return L0 / np.sqrt((1 + (f / fp1) ** 2) * (1 + (f / fp2) ** 2))
-
-
 def run_design(tag, cfg, d, ed, points=30, **options):
     """Loop gain, step response and integrated noise of a sized circuit in one dict (the options are those of `fc.circuit`)."""
     lg = fc.simulate_loop_gain(f"ex6_06_{tag}_lg", cfg, d, points=points, **options)
@@ -69,18 +72,31 @@ def run_design(tag, cfg, d, ed, points=30, **options):
     return {"lg": lg, "ts": r["ts"], "final": r["final"], "vn": fc.integrate_noise(nz["f"], nz["onoise"], 1e6)[1][-1]}
 
 
+def book_loop(s, p):
+    """The book's closed forms for the loop of the sized circuit, from the lookups' parameters (`p` of `fc.predict`):
+    (6.50) with (6.51) and (6.52) for L0; the unity-gain frequency and phase margin of Table 6.4 and the settling time of the two-pole loop (Table 6.5)
+    with (6.42) for fu1 and (6.38) for the pole; (6.53) with (6.54) for the noise."""
+    ratio = p["fp2_638"] / p["fu1_book"]
+    _, x, pm = fc.pole_ratio_metrics(ratio)
+    return {"L0_650": p["L0_650"], "L0_652": p["L0_652"], "fu": float(x) * p["fu1_book"], "pm": float(pm),
+            "ts": fc.settling_two_pole(ratio, s.ed) / (2 * math.pi * p["fu1_book"]), "vn": p["vn_tables_gm"], "ratio": ratio}
+
+
 def main():
     rep = Report("6.6", "Sizing and SPICE validation of the folded-cascode OTA", pages="357-362")
-    s = fc.Spec()
+    s0 = fc.Spec()
     cfg = fc.CHOSEN
-    c = fc.choose(cfg, s)
-    d, opt, pick = c["design"], c["opt"], c["pick"]
+    c = fc.choose(cfg, s0)
+    s, d, opt, pick = c["spec"], c["design"], c["opt"], c["pick"]
     p = fc.predict(cfg, s, d)
     dv = p["devices"]
-    lit_c = fc.choose(cfg, s, kappa=fc.BOOK_KAPPA)
+    an = fc.analyze(s, d, dv)
+    bk = book_loop(s, p)
+    tab_c = fc.choose(cfg, s0, flow="book")
+    lit_c = fc.choose(cfg, s0, flow="book", kappa=fc.BOOK_KAPPA)
     lit_pick = lit_c["pick"]
     book_power = 4 * BOOK["ID1"] * cfg.vdd
-    p_lit = fc.predict(cfg, s, lit_c["design"])
+    p_lit = fc.predict(cfg, lit_c["spec"], lit_c["design"])
 
     def node_pole(dev):
         """Pole of the node between M4 and M5 (their own node): (gm4 + gmb4)/(Css4 + Cdd5), Hz."""
@@ -152,7 +168,11 @@ def main():
     rep.text(f"""
         **The test bench** is Figure 6.1's capacitive feedback network around the OTA: an ideal balun drives the 10 mV differential input step (as in the book's transient simulation), the input pair's gates are biased through 1 GΩ to the
         common mode, the feedback capacitors CF close the loop, and an ideal common-mode feedback holds the output common mode at VDD/2 = {cfg.v_out:g} V by moving the gates of M2a,b (Example 6.2 explains why the ideal CMFB needs a 1 µs filter to be stable in the transient).
-        The lookups predict L0 = {p['L0']:.0f} for the sized circuit from (6.50) and (6.51) ({p['L0_652']:.0f} from the simplified (6.52)), a unity-gain frequency of {eng(p['fu'], 'Hz')}, a phase margin of {p['pm']:.0f}° from the two-pole loop and a settling time of {eng(p['ts_model'], 's')} to {100 * s.ed:g} %.
+        **The prediction** is the small-signal analysis of the sized circuit from the lookups (`_folded_cascode.analyze`): the half circuit in differential mode, four nodes (the input gate, the fold node, the output and the node between M4 and M5)
+        with the conductances gm, gmb and gds of every device, the capacitances Cgg, Cgd, Cdd, Css and the transcapacitance of the channel (the tables hold the symmetric capacitances only, but the drain current also responds to the gate and source voltages through the channel charge: it is taken
+        as {fc.PARTITION_D * 100:.0f} % of the intrinsic gate capacitance Cgg − 2 Cgd − Cbg for the gate and {fc.SOURCE_TO_DRAIN:g} times that for the source; the classical Ward and Dutton split gives the drain 40 % of the channel charge in saturation, and PSP's own capacitance matrix 33 to 40 % for these devices, with 1.09 to 1.16 for the source over the gate; the two numbers are not in the tables, and the comparison below tests them),
+        the capacitive feedback network, and each device's channel noise from the tables' STH and SFL.
+        It gives L0 = {an['T0']:.1f}, a unity-gain frequency of {eng(an['fu'], 'Hz')}, a phase margin of {an['pm']:.1f}°, a settling time of {eng(an['ts'], 's')} to {100 * s.ed:g} % and {an['noise'] * 1e6:.0f} µV of noise.
     """)
 
     # ---- ngspice --------------------------------------------------------------------------------------------------------
@@ -172,23 +192,41 @@ def main():
 
     lg = fc.simulate_loop_gain("ex6_06_lg", cfg, d, points=50)
     freq, T = lg["f"], lg["T"]
-    fp1 = p["fu1"] / p["L0"]  # dominant pole of the loop: L0 fp1 = fu1, the unity-gain frequency of the one-pole loop
-    model = two_pole_magnitude(freq, p["L0"], fp1, p["fp2"])
-    model_phase = -np.degrees(np.arctan(freq / fp1) + np.arctan(freq / p["fp2"]))
+    st = fc.simulate_step("ex6_06_step", cfg, d)
+    r = fc.settling_time(st["t"], st["vod"], fc.T_STEP, s.ed)
+    t, vod = st["t"], st["vod"]
+    tight = fc.simulate_step("ex6_06_step_tight", cfg, d, reltol=1e-6)
+    ts_tight = fc.settling_time(tight["t"], tight["vod"], fc.T_STEP, s.ed)["ts"]
+    nz = fc.simulate_noise("ex6_06_noise", cfg, d)
+    f_n, v_n = nz["f"], nz["onoise"]
+    f_int, v_int = fc.integrate_noise(f_n, v_n, 1e6)
     rep.compare([
-        ("Low-frequency loop gain L0, (6.50) with (6.51)", p["L0"], lg["T0"]),
-        ("Unity-gain frequency (MHz)", p["fu"] / 1e6, lg["fu"] / 1e6),
-        ("Phase margin (°)", p["pm"], lg["pm"]),
-    ], caption=(f"Loop gain by Middlebrook's double injection at CF (the book's Figure 6.21): lookups against ngspice. The book: L0 = {BOOK['L0']:.0f} ({BOOK['L0_db']:.1f} dB), fu = {eng(BOOK['fu'], 'Hz')}, PM = {BOOK['pm']:.2f}°."))
+        ("Low-frequency loop gain L0", an["T0"], lg["T0"]),
+        ("Unity-gain frequency (MHz)", an["fu"] / 1e6, lg["fu"] / 1e6),
+        ("Phase margin (°)", an["pm"], lg["pm"]),
+        ("Settling time to 0.1 % of the final value (ns)", an["ts"] * 1e9, r["ts"] * 1e9),
+        ("Final output step for the 10 mV input step (mV)", an["final"] * 10, r["final"] * 1e3),
+        ("Integrated output noise from 1 MHz (µV)", an["noise"] * 1e6, v_int[-1] * 1e6),
+    ], caption=(f"The loop, its step response and its noise (the book's Figures 6.21 to 6.23): small-signal analysis from the lookups against ngspice (Middlebrook's double injection at CF; transient; noise analysis). "
+                f"The book: L0 = {BOOK['L0']:.0f} ({BOOK['L0_db']:.1f} dB), fu = {eng(BOOK['fu'], 'Hz')}, PM = {BOOK['pm']:.2f}°, ts = {eng(BOOK['ts'], 's')}, {eng(BOOK['vn'], 'V')}rms."))
+    rep.book_formula([
+        ("L0, (6.50) with (6.51) and the lookups' parameters", bk["L0_650"], lg["T0"]),
+        ("L0, (6.52): one gm/ID for all five devices", bk["L0_652"], lg["T0"]),
+        ("Unity-gain frequency (MHz): Table 6.4 with (6.42) and (6.38)", bk["fu"] / 1e6, lg["fu"] / 1e6),
+        ("Phase margin (°): Table 6.4 with (6.38)", bk["pm"], lg["pm"]),
+        ("Settling time (ns): the two-pole loop of Table 6.5", bk["ts"] * 1e9, r["ts"] * 1e9),
+        ("Integrated output noise (µV): (6.53) with (6.54)", bk["vn"] * 1e6, v_int[-1] * 1e6),
+    ], caption="The book's closed forms for the same quantities, with the parameters of the lookups, against ngspice.")
+
     fig, (ax1, ax2) = figure(2, 1, size=(6.4, 5.4))
     ax1.semilogx(freq, 20 * np.log10(np.abs(T)), label="ngspice")
-    ax1.semilogx(freq, 20 * np.log10(model), "--", label=f"two poles: L0 = {p['L0']:.0f}, fp1 = {eng(fp1, 'Hz')}, fp2 = {eng(p['fp2'], 'Hz')}")
+    ax1.semilogx(an["f"], 20 * np.log10(np.abs(an["T"])), "--", label="small-signal analysis")
     ax1.axhline(0, color="0.5", linewidth=0.8)
     ax1.axvline(lg["fu"], color="0.5", linestyle=":", linewidth=0.8)
     ax1.set_ylabel("|loop gain| (dB)")
     ax1.set_ylim(-20, 45)
     ax2.semilogx(freq, np.degrees(np.unwrap(np.angle(T))), label="ngspice")
-    ax2.semilogx(freq, model_phase, "--", label="two poles")
+    ax2.semilogx(an["f"], np.degrees(np.unwrap(np.angle(an["T"]))), "--", label="small-signal analysis")
     ax2.axvline(lg["fu"], color="0.5", linestyle=":", linewidth=0.8)
     ax2.set_ylabel("phase of T (°)")
     ax2.set_xlabel("frequency (Hz)")
@@ -196,18 +234,19 @@ def main():
     ax2.legend(loc="lower left")
     for ax in (ax1, ax2):
         ax.set_xlim(1e3, 1e11)
-    rep.figure(fig, "loop", f"Loop gain of the OTA in its feedback network from ngspice, against the two poles that the lookups give: unity gain at {eng(lg['fu'], 'Hz')} with {lg['pm']:.1f}° of phase margin (the book's Figure 6.21).")
+    rep.figure(fig, "loop", f"Loop gain of the OTA in its feedback network from ngspice and from the small-signal analysis of the lookups: unity gain at {eng(lg['fu'], 'Hz')} with {lg['pm']:.1f}° of phase margin in ngspice (the book's Figure 6.21).")
 
-    st = fc.simulate_step("ex6_06_step", cfg, d)
-    r = fc.settling_time(st["t"], st["vod"], fc.T_STEP, s.ed)
-    t, vod = st["t"], st["vod"]
     fig, (ax1, ax2) = figure(2, 1, size=(6.4, 5.4))
-    ax1.plot((t - fc.T_STEP) * 1e9, vod * 1e3)
+    ax1.plot((t - fc.T_STEP) * 1e9, vod * 1e3, label="ngspice")
+    ax1.plot(an["t"] * 1e9, an["step"] * 10, "--", label="small-signal analysis")
     ax1.set_xlim(-1, 11)
     ax1.set_xlabel("time after the input step (ns)")
     ax1.set_ylabel(r"$v_{od}$ (mV)")
+    ax1.legend(loc="lower right")
     ok = t > fc.T_STEP
-    ax2.semilogy((t[ok] - fc.T_STEP) * 1e9, r["err"][ok])
+    ax2.semilogy((t[ok] - fc.T_STEP) * 1e9, r["err"][ok], label="ngspice")
+    err_an = np.abs(1 - an["step"] / an["final"])
+    ax2.semilogy(an["t"][an["t"] > 0] * 1e9, err_an[an["t"] > 0], "--", label="small-signal analysis")
     ax2.axhline(s.ed, color="#c55a11", linestyle="-.", linewidth=0.9)
     ax2.axvline(r["ts"] * 1e9, color="0.5", linestyle=":", linewidth=0.8)
     ax2.text(r["ts"] * 1e9 + 0.2, 3e-4, f"ts = {r['ts'] * 1e9:.2f} ns", fontsize=8)
@@ -215,26 +254,27 @@ def main():
     ax2.set_ylim(1e-5, 2)
     ax2.set_xlabel("time after the input step (ns)")
     ax2.set_ylabel(r"$\epsilon_d$")
-    rep.figure(fig, "step", f"Step response to a 10 mV differential input step (the book's Figure 6.22): {r['ts'] * 1e9:.2f} ns to {100 * s.ed:g} % of the final value of {r['final'] * 1e3:.2f} mV.")
+    ax2.legend(loc="upper right")
+    rep.figure(fig, "step", f"Step response to a 10 mV differential input step (the book's Figure 6.22): {r['ts'] * 1e9:.2f} ns to {100 * s.ed:g} % of the final value of {r['final'] * 1e3:.2f} mV in ngspice, with the small-signal analysis beside it.")
 
-    nz = fc.simulate_noise("ex6_06_noise", cfg, d)
-    f_n, v_n = nz["f"], nz["onoise"]
-    f_int, v_int = fc.integrate_noise(f_n, v_n, 1e6)
     fig, (ax1, ax2) = figure(2, 1, size=(6.4, 5.4))
-    ax1.loglog(f_n, v_n * 1e9)
+    ax1.loglog(f_n, v_n * 1e9, label="ngspice")
+    ax1.loglog(an["fn"], an["onoise"] * 1e9, "--", label="small-signal analysis")
     ax1.set_ylabel("output noise (nV/√Hz)")
     band = f_n >= 1e6
     ax1.set_ylim(0.5 * v_n[band].min() * 1e9, 2 * v_n[band].max() * 1e9)
-    ax2.semilogx(f_int, v_int * 1e6)
+    ax1.legend(loc="lower left")
+    f_an, v_an = fc.integrate_noise(an["fn"], an["onoise"], 1e6)
+    ax2.semilogx(f_int, v_int * 1e6, label="ngspice")
+    ax2.semilogx(f_an, v_an * 1e6, "--", label="small-signal analysis")
     ax2.axhline(s.vod_noise * 1e6, color="#c55a11", linestyle="-.", linewidth=0.9)
     ax2.set_ylabel("integrated noise (µV rms)")
     ax2.set_xlabel("frequency (Hz)")
+    ax2.legend(loc="lower right")
     for ax in (ax1, ax2):
         ax.set_xlim(1e6, 1e11)
-    rep.figure(fig, "noise", f"Output noise of the sized OTA (the book's Figure 6.23): spectrum and running integral from 1 MHz, {v_int[-1] * 1e6:.1f} µV rms.")
+    rep.figure(fig, "noise", f"Output noise of the sized OTA (the book's Figure 6.23): spectrum and running integral from 1 MHz, {v_int[-1] * 1e6:.1f} µV rms in ngspice and {an['noise'] * 1e6:.1f} µV in the small-signal analysis.")
 
-    tight = fc.simulate_step("ex6_06_step_tight", cfg, d, reltol=1e-6)
-    ts_tight = fc.settling_time(tight["t"], tight["vod"], fc.T_STEP, s.ed)["ts"]
     book_rows = [
         ["Settling time to 0.1 % of a 10 mV step (ns)", f"{s.ts * 1e9:g}", BOOK["ts"] * 1e9, r["ts"] * 1e9],
         ["Final output step (mV)", "20", BOOK["step"] * 1e3, r["final"] * 1e3],
@@ -260,21 +300,38 @@ def main():
     rep.table(["Device", "channel thermal (µV)", "flicker (µV)", "induced gate (µV)", "total (µV)"], rows,
               caption="ngspice's noise analysis source by source, both halves added in power (from 1 MHz to 100 GHz): what the output noise is made of. The drain-junction noise of the model is negligible and not listed.",
               digits=3, align="lrrrr")
-    therm = fc.thermal_by_transfer("ex6_06_tf", cfg, d, p)
     both = {role: math.hypot(by.get((role, "idid"), 0.0), by.get((role, "igig"), 0.0)) for role in DEVICE_ROWS}
-    worst_role = max(DEVICE_ROWS, key=lambda role: abs(both[role] / therm[role] - 1))
-    worst_both = abs(100 * (both[worst_role] / therm[worst_role] - 1))
-    idid_gap = [100 * (by.get((role, "idid"), 0.0) / therm[role] - 1) for role in DEVICE_ROWS]
-    rep.compare([(f"{role}: thermal noise (µV)", therm[role] * 1e6, by.get((role, "idid"), 0.0) * 1e6) for role in DEVICE_ROWS],
-                labels=("Tables' density × transfer", "ngspice idid"),
-                caption=(f"The thermal noise of each device from the tables' noise density and the simulated transfer function to the output, against the model's idid term (both halves); the idid term is {-max(idid_gap):.0f} to {-min(idid_gap):.0f} % "
-                         f"lower because ngspice's noise analysis has a second thermal source, the induced gate noise igig (table above): added to idid in power, the two come within {worst_both:.1f} % of the tables' density at every device ({worst_role} the furthest)."))
+    flicker_ng = math.sqrt(sum(by.get((role, "flicker"), 0.0) ** 2 for role in DEVICE_ROWS))
+    flicker_an = math.sqrt(sum(v**2 for v in an["flicker_by_device"].values()))
+    resid = {role: 100 * (both[role] / an["thermal_by_device"][role] - 1) for role in DEVICE_ROWS}
+    worst_role = max(resid, key=lambda role: abs(resid[role]))
+    rep.compare([(f"{role}: thermal noise (µV)", an["thermal_by_device"][role] * 1e6, both[role] * 1e6) for role in DEVICE_ROWS]
+                + [("flicker noise of the ten devices (µV)", flicker_an * 1e6, flicker_ng * 1e6)],
+                labels=("Tables' density, analysis", "ngspice: idid and igig in power"),
+                caption=("The noise of each device from the tables' thermal density (STH) and flicker density (SFL) through the transfer function of the small-signal analysis, against ngspice's noise analysis, in which the channel's thermal noise is "
+                         "two sources, idid (the channel current) and igig (the induced gate noise), added in power (both halves)."))
+
+    bands = [(1e6, 1e8), (1e8, 1e9), (1e9, 1e10), (1e10, 1e11)]
+    band_rows, band_power = [], []
+    for k, (f1, f2) in enumerate(bands):
+        sb = fc.simulate_noise_sources(f"ex6_06_band{k}", cfg, d, points=40, fstart=f1, fstop=f2)["by_source"]
+        fb = np.logspace(math.log10(f1), math.log10(f2), 40 * int(round(math.log10(f2 / f1))) + 1)
+        nb = fc.noise_model(dv, d["CF"], d["CS"], d["CL"], fb)
+        diff = [100 * (math.hypot(sb.get((role, "idid"), 0.0), sb.get((role, "igig"), 0.0)) / fc.integrate_power(fb, nb["power_thermal"][role], fmin=f1) - 1) for role in DEVICE_ROWS]
+        share = 100 * sum(fc.integrate_power(fb, v, fmin=f1) ** 2 for v in nb["power_by_device"].values()) / an["noise"] ** 2
+        band_rows.append([f"{eng(f1, 'Hz')} to {eng(f2, 'Hz')}", *diff, share])
+        band_power.append(share)
+    rep.table(["Band", *[f"{role} (%)" for role in DEVICE_ROWS], "share of the noise power (%)"], band_rows,
+              caption=("Where the thermal-noise differences of the table above come from: the same comparison in four bands (difference of ngspice's idid and igig in power from the analysis, and the band's share of the analysis's noise power). "
+                       "M1, M2 and M5, whose sources are at a supply or the tail's virtual ground, agree to 1 % up to 10 GHz; M3 and M4, whose sources are the floating fold node and the node between M4 and M5, differ from 100 MHz on. "
+                       f"The band above 10 GHz, where the differences are largest, carries {band_power[3]:.1f} % of the power."),
+              digits=3, align="lrrrrrr")
 
     # ---- the output branch with ideal current sources, and the tail as a transistor -----------------------------------------
     lit_run = run_design("literal", cfg, lit_c["design"], s.ed)
     sinks = {}
     for key, c_x in (("std", c), ("literal", lit_c)):
-        cdd4 = fc.predict(cfg, s, c_x["design"])["devices"]["M4"]["cdd"]
+        cdd4 = fc.predict(cfg, c_x["spec"], c_x["design"])["devices"]["M4"]["cdd"]
         sinks[key] = run_design(f"{key}_sinks", cfg, c_x["design"], s.ed, ideal_sinks=cdd4)
     std_run = {"lg": lg, "ts": r["ts"], "final": r["final"], "vn": v_int[-1]}
     ti = std_run
@@ -285,16 +342,21 @@ def main():
     gm_ratio = dv["M1"]["gm"] / dv["M3"]["gm"]
     extra_power = totals["M3"] ** 2 + totals["M4"] ** 2
     three = math.sqrt(sum(totals[role] ** 2 for role in ("M1", "M2", "M5")))
+    gmb_effect = (p["A0"] / (p["L0_650"] / p["beta_book"])) - 1  # exact output conductance and current division against (6.51) and (6.43)
+    miller_effect = p["beta_lf"] / p["beta_book"] - 1
     rep.text(f"""
-        **Loop gain.** {lg['T0']:.0f} in simulation against {p['L0']:.0f} from (6.50) with (6.51) ({100 * (lg['T0'] / p['L0'] - 1):+.0f} %) and {p['L0_652']:.0f} from the simplified (6.52), which is {100 * (1 - p['L0_652'] / lg['T0']):.0f} % low. (6.52) assumes one gm/ID for all five
-        transistors, and here M1 runs at {opt['gm_id1']:.1f} S/A while the others run at {s.gm_id_cas:g} S/A (gm1/gm3 = {gm_ratio:.2f}, the size of the gap of {p['L0'] / p['L0_652']:.2f} between (6.50) and (6.52)). The unity-gain frequency is {100 * (lg['fu'] / p['fu'] - 1):+.1f} %
-        from the two-pole estimate and the phase margin {lg['pm'] - p['pm']:+.1f}° from it.
-        **Settling.** The loop settles in {r['ts'] * 1e9:.2f} ns (an integration tolerance ten times tighter changes it by {'less than 0.01 %' if abs(ts_tight / r['ts'] - 1) < 1e-4 else format(100 * (ts_tight / r['ts'] - 1), '+.2f') + ' %'}), {100 * (r['ts'] / s.ts):.0f} % of the {s.ts * 1e9:.0f} ns target and {100 * (r['ts'] / BOOK['ts']):.0f} % of the book's result; the two-pole model of Section 6.2.1 predicted {p['ts_model'] * 1e9:.2f} ns from the tables' poles, so the
-        second pole speeds the response up as Table 6.5 says, and the simulation has that speed-up. With ideal current sources of the same current (and M4's drain capacitance) in place of M4 and M5 it settles in {sinks['std']['ts'] * 1e9:.2f} ns, so the output branch costs
-        {100 * (r['ts'] / sinks['std']['ts'] - 1):.0f} % of the settling time at L4,5 = {eng(pick['L45'], 'm')}; at {eng(lit_pick['L45'], 'm')} (the book-literal stack, below) it costs {100 * (lit_run['ts'] / sinks['literal']['ts'] - 1):.0f} %.
-        **Noise.** {v_int[-1] * 1e6:.1f} µV against the {s.vod_noise * 1e6:.0f} µV target ({100 * (v_int[-1] / s.vod_noise - 1):+.1f} %). (6.53) and (6.54) count M1, M2 and M5 only. In simulation these three give {three * 1e6:.0f} µV, {100 * (three / s.vod_noise - 1):+.0f} % from the formula's {s.vod_noise * 1e6:.0f} µV,
-        and the cascodes M3 and M4 that the formula neglects add {100 * extra_power / v_int[-1] ** 2:.0f} % of the noise power: the two approximations nearly cancel, so the agreement within {abs(100 * (v_int[-1] / s.vod_noise - 1)):.1f} % is partly luck.
-        The noise is thermal (flicker adds {100 * (math.sqrt(sum(by.get((role, 'flicker'), 0.0) ** 2 for role in DEVICE_ROWS)) / src['total']) ** 2:.0f} % of the power, from 1 MHz on), and M2 contributes the most ({totals['M2'] * 1e6:.0f} µV): its γ of {dv['M2']['gamma']:.2f} is twice that of the n-channel devices and it carries twice their current.
+        **Loop gain.** {lg['T0']:.1f} in ngspice against {an['T0']:.1f} from the analysis ({100 * (lg['T0'] / an['T0'] - 1):+.1f} %). The book's (6.50) with (6.51) gives {bk['L0_650']:.1f} ({100 * (lg['T0'] / bk['L0_650'] - 1):+.0f} %) by two errors that nearly cancel: (6.51) leaves
+        out the body transconductance of the cascodes (with gds3 in the current division it raises the gain from the gate to the output of the exact circuit by {100 * gmb_effect:.0f} %), and (6.46) with (6.47) takes the Miller gain of the fold node as gm1/gm3 = {gm_ratio:.2f}
+        ({p['Ax_hf']:.2f} at the crossover with all the node's conductances) for the input capacitance at every frequency, while the plateau of the loop sees the gain of the whole OTA from the gate to the fold node ({p['Ax_lf']:.1f}), a larger input capacitance and a feedback factor {100 * -miller_effect:.0f} % lower ({p['beta_lf']:.3f} against {p['beta_book']:.3f}). The simplified (6.52) is {100 * (1 - bk['L0_652'] / lg['T0']):.0f} % below ngspice: it also assumes one gm/ID for all five
+        transistors, and here M1 runs at {opt['gm_id1']:.1f} S/A while the others run at {s.gm_id_cas:g} S/A (gm1/gm3 = {gm_ratio:.2f}). The unity-gain frequency is {100 * (lg['fu'] / an['fu'] - 1):+.1f} % and the phase margin {lg['pm'] - an['pm']:+.1f}° from the analysis.
+        **Settling.** The loop settles in {r['ts'] * 1e9:.2f} ns (an integration tolerance ten times tighter changes it by {'less than 0.01 %' if abs(ts_tight / r['ts'] - 1) < 1e-4 else format(100 * (ts_tight / r['ts'] - 1), '+.2f') + ' %'}), {100 * (r['ts'] / s.ts):.0f} % of the {s.ts * 1e9:.0f} ns target and {100 * (r['ts'] / BOOK['ts']):.0f} % of the book's result;
+        the analysis gives {an['ts'] * 1e9:.2f} ns ({100 * (r['ts'] / an['ts'] - 1):+.1f} %). The speed-up against the one-pole {s.ts * 1e9:.0f} ns comes from the second pole, as Table 6.5 says, and the sizing ignores it, as the book's does; the two-pole loop of Table 6.5 with (6.38)
+        and (6.42) predicts {bk['ts'] * 1e9:.2f} ns ({100 * (r['ts'] / bk['ts'] - 1):+.0f} %): it has one non-dominant pole and a constant feedback factor, while the loop has the pole-zero pair of the feedback factor's change between the plateau and the crossover and the zero of M1's gate-drain coupling.
+        With ideal current sources of the same current (and M4's drain capacitance) in place of M4 and M5 it settles in {sinks['std']['ts'] * 1e9:.2f} ns ({100 * (sinks['std']['ts'] / r['ts'] - 1):+.1f} %): at L4,5 = {eng(pick['L45'], 'm')} the output branch costs no settling time; at {eng(lit_pick['L45'], 'm')} (the book-literal stack, below) it costs {100 * (lit_run['ts'] / sinks['literal']['ts'] - 1):.0f} %.
+        **Noise.** {v_int[-1] * 1e6:.1f} µV against the {s.vod_noise * 1e6:.0f} µV target ({100 * (v_int[-1] / s.vod_noise - 1):+.1f} %) and {an['noise'] * 1e6:.1f} µV from the analysis. (6.53) with (6.54) gives {bk['vn'] * 1e6:.0f} µV ({100 * (v_int[-1] / bk['vn'] - 1):+.1f} %): it counts M1, M2 and M5 only
+        (in ngspice these three give {three * 1e6:.0f} µV, and the cascodes M3 and M4 add {100 * extra_power / v_int[-1] ** 2:.0f} % of the noise power) and takes the noise bandwidth of a single-pole loop. The noise is thermal (flicker adds {100 * (flicker_ng / src['total']) ** 2:.0f} % of the power, from 1 MHz on),
+        and M2 contributes the most ({totals['M2'] * 1e6:.0f} µV): its γ of {dv['M2']['gamma']:.2f} is twice that of the n-channel devices and it carries twice their current. Per device, the thermal noise of the analysis is within {max(abs(v) for v in resid.values()):.1f} % of ngspice's idid and igig added in power
+        (the furthest is {worst_role}, {resid[worst_role]:+.1f} %, {100 * (totals[worst_role] / src['total']) ** 2:.1f} % of the noise power; it comes from the band between {eng(bands[1][0], 'Hz')} and {eng(bands[2][1], 'Hz')}, see the band table); with idid alone ngspice is up to {100 * (1 - min(by[(role, 'idid')] / an['thermal_by_device'][role] for role in DEVICE_ROWS)):.0f} % below the tables' thermal noise, and the induced gate noise is the difference.
     """)
 
     rep.heading("The output branch and the tail")
@@ -313,57 +375,64 @@ def main():
     rep.text(f"""
         **The tail transistor changes nothing in the differential response** (loop gain {100 * (tt['lg']['T0'] / ti['lg']['T0'] - 1):+.1f} %, unity-gain frequency {100 * (tt['lg']['fu'] / ti['lg']['fu'] - 1):+.1f} %, settling {100 * (tt['ts'] / ti['ts'] - 1):+.1f} %, noise {100 * (tt['vn'] / ti['vn'] - 1):+.1f} %):
         the tail node is a virtual ground for a differential signal, so its conductance ({eng(op_mt['mt_gds'], 'S')}, gm/gds = {op_mt['mt_gm'] / op_mt['mt_gds']:.0f}) enters only the common-mode response, which the ideal CMFB of this bench does not exercise. The transistor carries {eng(op_mt['mt_id'], 'A')}
-        (design {eng(2 * opt['ID1'], 'A')}) at VDS = {op_mt['mt_vds']:.3f} V and VDSAT = {op_mt['mt_vdsat']:.3f} V, saturated with {1e3 * (op_mt['mt_vds'] - op_mt['mt_vdsat']):.0f} mV to spare. **The output cascode and source matter more:** with M4 and M5 as ideal current sources the settling would be
-        {100 * (1 - sinks['std']['ts'] / r['ts']):.0f} % shorter here and {100 * (1 - sinks['literal']['ts'] / lit_run['ts']):.0f} % shorter for the book-literal stack, whose {eng(lit_pick['L45'], 'm')}-long n-channel pair slows the loop: the node between M4 and M5 has its pole at (gm4 + gmb4)/(2π (Css4 + Cdd5)) = {eng(fy_std, 'Hz')} ({fy_std / s.fu1:.1f} fu1) here and at {eng(fy_lit, 'Hz')} ({fy_lit / s.fu1:.1f} fu1) for the book-literal stack, close to the loop's crossover.
+        (design {eng(2 * opt['ID1'], 'A')}) at VDS = {op_mt['mt_vds']:.3f} V and VDSAT = {op_mt['mt_vdsat']:.3f} V, saturated with {1e3 * (op_mt['mt_vds'] - op_mt['mt_vdsat']):.0f} mV to spare. **The output cascode and source** cost
+        {100 * (r['ts'] / sinks['std']['ts'] - 1):.1f} % of the settling time here and {100 * (lit_run['ts'] / sinks['literal']['ts'] - 1):.0f} % for the book-literal stack, whose {eng(lit_pick['L45'], 'm')}-long n-channel pair loads the loop more: the node between M4 and M5 has its pole at (gm4 + gmb4)/(2π (Css4 + Cdd5)) =
+        {eng(fy_std, 'Hz')} ({fy_std / s.fu1:.1f} fu1) here and at {eng(fy_lit, 'Hz')} ({fy_lit / s.fu1:.1f} fu1) for the book-literal stack.
     """)
 
-    # ---- the variants in simulation: the RF layouts, and the book-literal stack ------------------------------------------
+    # ---- the variants in simulation: the RF layouts, the closed forms' stacks, and the settling margin --------------------------------
     rep.heading("The variants in simulation")
     variants = {STANDARD: {"c": c, **std_run, "area": fc.area(d) / 1e-12}}
     for role in fc.ALL_ROLES:
         cfg_v = cfg.rf(role)
-        c_v = fc.choose(cfg_v, s)
+        c_v = fc.choose(cfg_v, s0, L1=c["L1"])
         variants[f"RF layout of {role} only"] = {"c": c_v, **run_design(f"rf_{role.lower()}", cfg_v, c_v["design"], s.ed), "area": fc.area(c_v["design"]) / 1e-12}
     cfg_all = cfg.rf()
-    c_all = fc.choose(cfg_all, s)
+    c_all = fc.choose(cfg_all, s0, L1=c["L1"])
     variants["RF layout of all five"] = {"c": c_all, **run_design("rf_all", cfg_all, c_all["design"], s.ed), "area": fc.area(c_all["design"]) / 1e-12}
+    variants[CLOSED] = {"c": tab_c, **run_design("closed", cfg, tab_c["design"], s.ed), "area": fc.area(tab_c["design"]) / 1e-12}
     variants[LITERAL] = {"c": lit_c, **lit_run, "area": fc.area(lit_c["design"]) / 1e-12}
+    # the settling margin: the fu1 at which the analysis settles in the specified time
+    ts_spec = s0.ts / (an["ts"] / s0.ts)
+    for _ in range(8):
+        c_m = fc.choose(cfg, dataclasses.replace(s0, ts=ts_spec))
+        an_m = fc.analyze(c_m["spec"], c_m["design"], fc.predict(cfg, c_m["spec"], c_m["design"])["devices"])
+        if abs(an_m["ts"] / s0.ts - 1) < 0.005:
+            break
+        ts_spec *= s0.ts / an_m["ts"]
+    variants[MARGIN] = {"c": c_m, **run_design("margin", cfg, c_m["design"], s.ed), "area": fc.area(c_m["design"]) / 1e-12}
     std_v = variants[STANDARD]
     table = []
     for name, v in variants.items():
         o_v, pk_v = v["c"]["opt"], v["c"]["pick"]
         table.append([name, v["c"]["L1"] * 1e6, pk_v["L23"] * 1e6, pk_v["L45"] * 1e6, o_v["ID1"] * 1e6, v["lg"]["T0"], v["lg"]["fu"] / 1e6, v["lg"]["pm"], v["ts"] * 1e9, v["vn"] * 1e6, v["area"]])
     rep.table(["Design", "L1 (µm)", "L2,3 (µm)", "L4,5 (µm)", "ID1 (µA)", "L0", "fu (MHz)", "PM (°)", "ts (ns)", "noise (µV)", "area (µm²)"], table,
-              caption=(f"Variants of the sized circuit in simulation, each sized by the whole flow of Examples 6.4 to 6.6 (lengths, input pair, widths): RF layout of one role at a time and of all five (Example 6.4's table), and the "
-                       f"output branch that the book's first-pass κ = {fc.BOOK_KAPPA:g} would pick. The specifications are L0 > {s.L0_min:g}, ts ≤ {s.ts * 1e9:g} ns and {s.vod_noise * 1e6:g} µV of noise."),
+              caption=(f"Variants of the sized circuit in simulation, each sized by the whole flow of Examples 6.4 to 6.6 (lengths, input pair, widths) for {s.vod_noise * 1e6:g} µV of noise by the analysis: RF layout of one role at a time and of all five, the stacks that the book's closed forms "
+                       f"(6.52) and (6.38) pick (κ from the tables, the book's κ = {fc.BOOK_KAPPA:g}), and the loop sized so that the analysis settles in {s.ts * 1e9:g} ns (fu1 = {eng(c_m['spec'].fu1, 'Hz')} instead of {eng(s.fu1, 'Hz')}). The specifications are L0 > {s.L0_min:g}, ts ≤ {s.ts * 1e9:g} ns and {s.vod_noise * 1e6:g} µV of noise."),
               digits=4, align="lrrrrrrrrrr")
     swaps = {role: variants[f"RF layout of {role} only"] for role in fc.ALL_ROLES}
-    cost_of = {role: 100 * (v["c"]["opt"]["ID1"] / std_v["c"]["opt"]["ID1"] - 1) for role, v in swaps.items()}
-    free = [role for role, cost in cost_of.items() if abs(cost) < 0.1]
-    all_v, lit_v = variants["RF layout of all five"], variants[LITERAL]
-    free_text = ""
-    for role in free:
-        v = swaps[role]
-        if not (v["ts"] < std_v["ts"] * 0.95 or v["area"] < std_v["area"] * 0.95):
-            free_text += (f" The RF layout of {role} alone changes neither the current nor the settling ({cost_of[role]:+.2f} %, {v['ts'] * 1e9:.2f} ns) and gives {v['vn'] * 1e6:.0f} µV of noise.")
-        else:
-            free_text += (f" The RF layout of {role} alone costs no current ({cost_of[role]:+.2f} %): the flow spends its higher pole on a longer M2, M3 ({v['c']['pick']['L23'] * 1e6:.2f} µm) and a shorter M4, M5 ({v['c']['pick']['L45'] * 1e6:.2f} µm), and the circuit "
-                          f"settles in {v['ts'] * 1e9:.2f} ns ({100 * (v['ts'] / std_v['ts'] - 1):+.0f} %) with {100 * (v['area'] / std_v['area'] - 1):+.0f} % gate area, a phase margin of {v['lg']['pm']:.0f}° ({v['lg']['pm'] - std_v['lg']['pm']:+.0f}°) and {v['vn'] * 1e6:.0f} µV of noise "
-                          f"({100 * (v['vn'] / std_v['vn'] - 1):+.0f} %, {100 * (v['vn'] / s.vod_noise - 1):+.1f} % against the {s.vod_noise * 1e6:g} µV target). That is a tie in the criterion (current at the given noise and bandwidth), with a gain in a quantity that the specification does not ask for "
-                          f"(settling time, already {100 * std_v['ts'] / s.ts:.0f} % of the target) and a small loss in one it does (noise). The RF models describe a different layout, so the standard device is kept; RF {role} is the option to take if settling margin were worth that layout.")
+    corrected = {role: v["c"]["opt"]["ID1"] * (v["vn"] / s.vod_noise) ** 2 for role, v in swaps.items()}
+    ref_corr = opt["ID1"] * (v_int[-1] / s.vod_noise) ** 2
+    paper_best = min(swaps, key=lambda role: swaps[role]["c"]["opt"]["ID1"])
+    all_v, lit_v, tab_v, mar_v = variants["RF layout of all five"], variants[LITERAL], variants[CLOSED], variants[MARGIN]
     rep.text(f"""
-        **Standard or RF.** No RF swap lowers the current by more than {-min(0.0, min(cost_of.values())):.2f} %: the RF layout of M1 changes it by {cost_of['M1']:+.1f} %, of M2 by {cost_of['M2']:+.1f} %, of M3 by {cost_of['M3']:+.2f} %, of M4 by {cost_of['M4']:+.1f} % and of M5 by {cost_of['M5']:+.2f} %, and of all five by {100 * (all_v['c']['opt']['ID1'] / std_v['c']['opt']['ID1'] - 1):+.1f} % ({all_v['ts'] * 1e9:.2f} ns, {all_v['vn'] * 1e6:.0f} µV).{free_text}
-        **The book-literal stack** (first-pass κ = {fc.BOOK_KAPPA:g}, L4,5 = {eng(lit_pick['L45'], 'm')}) needs {100 * (lit_v['c']['opt']['ID1'] / std_v['c']['opt']['ID1'] - 1):+.0f} % current, {lit_v['area'] / std_v['area']:.1f} times the gate area, settles in {lit_v['ts'] * 1e9:.2f} ns ({100 * (lit_v['ts'] / std_v['ts'] - 1):+.0f} %)
-        and has {lit_v['vn'] * 1e6:.0f} µV of noise ({100 * (lit_v['vn'] / s.vod_noise - 1):+.1f} % over the target): the pessimistic κ asked for a longer output pair than the specification needs, as its simulated loop gain shows ({lit_v['lg']['T0']:.0f} against the {s.L0_min:g} required).
+        **Standard or RF.** In the analysis the RF layout of {paper_best} alone needs {100 * (swaps[paper_best]['c']['opt']['ID1'] / opt['ID1'] - 1):+.1f} % current; the other swaps change it by
+        {', '.join(f"{role} {100 * (v['c']['opt']['ID1'] / opt['ID1'] - 1):+.1f} %" for role, v in swaps.items() if role != paper_best)}, and all five RF by {100 * (all_v['c']['opt']['ID1'] / opt['ID1'] - 1):+.1f} %. Simulated, the RF M3 design
+        has {swaps[paper_best]['vn'] * 1e6:.0f} µV of noise ({100 * (swaps[paper_best]['vn'] / s.vod_noise - 1):+.1f} % over the specification, against {100 * (v_int[-1] / s.vod_noise - 1):+.1f} % for the standard design): the RF model's own resistors add noise that the tables do not hold, and the current for {s.vod_noise * 1e6:g} µV is {corrected[paper_best] * 1e6:.1f} µA
+        against {ref_corr * 1e6:.1f} µA ({100 * (corrected[paper_best] / ref_corr - 1):+.1f} %). At the specified noise no swap beats the standard devices, which are kept (the decision of Example 6.4, with its ngspice noise measure, is confirmed by the full simulation: loop gain, settling and noise are in the table).
+        **The stacks of the closed forms.** With κ from the tables (6.52) and (6.38) pick L2,3 = {eng(tab_c['pick']['L23'], 'm')} and L4,5 = {eng(tab_c['pick']['L45'], 'm')}: the circuit needs {100 * (tab_v['c']['opt']['ID1'] / opt['ID1'] - 1):+.1f} % current and has L0 = {tab_v['lg']['T0']:.0f}, which is {100 * (tab_v['lg']['T0'] / s.L0_min - 1):.0f} % above the specification
+        (the closed form put it at {tab_c['pick']['first_scan']['L0_652']:.0f}); with the book's κ = {fc.BOOK_KAPPA:g} the pair is {eng(lit_pick['L23'], 'm')} and {eng(lit_pick['L45'], 'm')}, {100 * (lit_v['c']['opt']['ID1'] / opt['ID1'] - 1):+.0f} % current, {lit_v['area'] / std_v['area']:.1f} times the gate area, {lit_v['ts'] * 1e9:.2f} ns of settling and L0 = {lit_v['lg']['T0']:.0f}.
+        **The settling margin.** The sizing rule (6.11) gives the loop the unity-gain frequency of a one-pole loop that settles in {s.ts * 1e9:g} ns, and the real loop settles in {r['ts'] * 1e9:.2f} ns. Sized so that the analysis settles in {s.ts * 1e9:g} ns the loop needs fu1 = {eng(c_m['spec'].fu1, 'Hz')} and {mar_v['c']['opt']['ID1'] * 1e6:.1f} µA
+        ({100 * (mar_v['c']['opt']['ID1'] / opt['ID1'] - 1):+.0f} %), and ngspice gives {mar_v['ts'] * 1e9:.2f} ns, L0 = {mar_v['lg']['T0']:.0f}, {mar_v['vn'] * 1e6:.0f} µV: that is what the book's rule leaves unused; the design of this example keeps the rule, as the book does.
     """)
 
     # ---- differences -------------------------------------------------------------------------------------------------------
     rep.heading("Differences from the book")
     rep.bullets([
         f"Every specification is met in simulation: settling {r['ts'] * 1e9:.2f} ns against {s.ts * 1e9:.0f} ns, L0 {lg['T0']:.0f} against {s.L0_min:g}, noise {v_int[-1] * 1e6:.0f} µV against {s.vod_noise * 1e6:.0f} µV. The book's circuit settles in {BOOK['ts'] * 1e9:.2f} ns, with L0 {BOOK['L0']:.0f}, fu {eng(BOOK['fu'], 'Hz')} and {BOOK['vn'] * 1e6:.0f} µV.",
-        f"The loop gain is {lg['T0']:.0f} against the book's {BOOK['L0']:.0f}, with a shorter p-channel pair (M2, M3) and a longer n-channel pair (M4, M5) than the book's 0.4 µm; the simplified (6.52) that both flows use for the length scan puts it at {p['L0_652']:.0f}, {100 * (1 - p['L0_652'] / lg['T0']):.0f} % low, because it assumes one gm/ID for all devices.",
-        f"The supply current is {eng(4 * opt['ID1'], 'A')} against {eng(4 * BOOK['ID1'], 'A')} for the book's ID1 of {eng(BOOK['ID1'], 'A')}, for a similar input transconductance ({eng(opt['gm1'], 'S')} here, {eng(BOOK['gm_id1'] * BOOK['ID1'], 'S')} in the book): the input pair of this process keeps a high fT deeper into weak inversion ({eng(opt['fT1'], 'Hz')} at {opt['gm_id1']:.1f} S/A and {eng(c['L1'], 'm')}, against the book's {eng(BOOK['fT1'], 'Hz')} at {BOOK['gm_id1']} S/A and 200 nm), so the optimum sits at a higher gm/ID and the same transconductance costs less current. The noisier p-channel devices push the other way (α of {opt['alpha']:.1f} against the book's {BOOK['alpha']}).",
-        f"The device types and lengths differ for the reasons of Examples 6.4 and 6.5 (n-channel input pair, p-channel M2 and M3, long n-channel M4 and M5, L1 = {eng(c['L1'], 'm')}), and the capacitances follow from the resulting CLtot and β.",
+        f"The loop gain is {lg['T0']:.0f} against the book's {BOOK['L0']:.0f}: the lengths follow from the small-signal analysis (L2,3 = {eng(pick['L23'], 'm')}, L4,5 = {eng(pick['L45'], 'm')}), which puts L0 at the specification's margin, and (6.52), which both flows would use, is {100 * (1 - bk['L0_652'] / lg['T0']):.0f} % low here.",
+        f"The supply current is {eng(4 * opt['ID1'], 'A')} against {eng(4 * BOOK['ID1'], 'A')} for the book's ID1 of {eng(BOOK['ID1'], 'A')}, for a similar input transconductance ({eng(opt['gm1'], 'S')} here, {eng(BOOK['gm_id1'] * BOOK['ID1'], 'S')} in the book): the input pair of this process keeps a high fT deeper into weak inversion ({eng(opt['fT1'], 'Hz')} at {opt['gm_id1']:.1f} S/A and {eng(c['L1'], 'm')}, against the book's {eng(BOOK['fT1'], 'Hz')} at {BOOK['gm_id1']} S/A and 200 nm), so the optimum sits at a higher gm/ID and the same transconductance costs less current. The noisier p-channel devices push the other way (α of {p['alpha_tables_gm']:.1f} against the book's {BOOK['alpha']}).",
+        f"The device types and lengths differ for the reasons of Examples 6.4 and 6.5 (n-channel input pair, p-channel M2 and M3, L1 = {eng(c['L1'], 'm')}), and the capacitances follow from the resulting CLtot and β.",
         "The common-mode feedback and the bias voltages are ideal, as in the book; a transistor-level CMFB and bias network would add their own poles and noise. The tail is checked as a transistor. The noise integral starts at 1 MHz, the band of the book's Figure 6.23.",
     ])
     rep.value("W", {role: d["devices"][role]["W"] for role in DEVICE_ROWS}, "m")

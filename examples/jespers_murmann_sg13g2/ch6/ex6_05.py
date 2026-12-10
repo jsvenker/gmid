@@ -4,8 +4,12 @@ Book: find the inversion level of the input pair of the folded-cascode OTA for t
 Example 6.4, ts = 5 ns to 0.1 %, 400 uV rms of differential output noise, G = 2, FO = 0.5, input lengths of 100 to 400 nm,
 gamma = 0.7 for all transistors and self-loading accounted for. (65 nm, L1 = 200 nm: fu1 = 220 MHz, fp2/fu1 = 6.6, PM = 81 deg,
 gm/ID1 = 18.7 S/A, ID1 = 163 uA, beta/betamax = 0.728, CLtot = 508 fF, Cself/CLtot = 0.23, fT1 = 2.5 GHz = 11 fu1.)
+
+The design curve uses the current division and the Miller gain of the fold node with all its conductances (`fold_division`), and
+the noise factor that makes the small-signal analysis of the sized circuit have the specified noise (`Spec.noise_scale`).
 """
 
+import dataclasses
 import math
 
 import numpy as np
@@ -27,16 +31,6 @@ def sim_params(op, role, side="a"):
     return {k: op[f"{name}_{k}"] for k in ("gm", "gds", "gmb", "cgg", "cgd", "cdd", "css")}
 
 
-def noise_with_tables(cfg, s, o, gm_id_cas, Lcas):
-    """What (6.53) gives for the design `o` with the thermal-noise factors of the tables (the formula's own alpha uses the spec's
-    gamma when it has one): V rms."""
-    g1 = np.array([o["gm_id1"]])
-    gamma1 = float(fc.input_pair(cfg, o["L1"], g1)["gamma"][0])
-    b = {r: fc.branch(cfg, r, gm_id_cas[r], Lcas[r]) for r in ("M2", "M5")}
-    alpha = 2 * (gamma1 + b["M5"]["gamma"] * gm_id_cas["M5"] / o["gm_id1"] + 2 * b["M2"]["gamma"] * gm_id_cas["M2"] / o["gm_id1"])
-    return math.sqrt(alpha * fc.KB * s.T / (o["beta"] * o["cltot"])), alpha
-
-
 def candidate_row(cfg_, s, o, gm_id_cas, Lcas):
     d = fc.size(cfg_, s, o, gm_id_cas, Lcas)
     return {"L1 (µm)": o["L1"] * 1e6, "gm/ID1 (S/A)": o["gm_id1"], "ID1 (µA)": o["ID1"] * 1e6, "β/βmax": o["beta"] / s.beta_max,
@@ -50,11 +44,13 @@ NO_DESIGN = {"L1 (µm)": float("nan"), "gm/ID1 (S/A)": float("nan"), "ID1 (µA)"
 
 def main():
     rep = Report("6.5", "Optimization of the folded-cascode OTA", pages="352-357")
-    s = fc.Spec()
+    s0 = fc.Spec()
     cfg = fc.CHOSEN
-    c = fc.choose(cfg, s)
-    pick, gm_id_cas, Lcas, by_L1 = c["pick"], c["gm_id_cas"], c["Lcas"], c["by_L1"]
+    c = fc.choose(cfg, s0)
+    s = c["spec"]  # with the noise factor of the design curve that the final design settled on
+    pick, gm_id_cas, Lcas = c["pick"], c["gm_id_cas"], c["Lcas"]
     L1, opt = c["L1"], c["opt"]
+    by_L1 = {x: fc.optimize(cfg, s, x, gm_id_cas, Lcas, iterations=40) for x in fc.M1_LENGTHS}  # the same noise factor for every input length
     ratio = pick["ratio"]
     Q, x_u, pm = (float(v) for v in fc.pole_ratio_metrics(ratio))
     book_ratio = BOOK["ratio"]
@@ -104,22 +100,23 @@ def main():
               ("sg13_hv_pmos (p-input, 3.3 V)", fc.Config("p-input", "sg13_hv_pmos", "sg13_hv_nmos", "sg13_hv_pmos")))
     other_notes = {}
     for name, c_other in others:
-        lengths = fc.length_grid(c_other)
-        L1_o = float(c_other.device("M1").L[0])
-        pk = fc.pick_lengths(fc.length_scan(c_other, s, lengths, lengths, L1_o), s)
-        g_o, L_o = fc.stack(s, pk["L23"], pk["L45"])
-        o = fc.optimize(c_other, s, L1_o, g_o, L_o, iterations=40)
+        L1_o = float(c_other.device("M1").L[0]) if c_other.vdd != 1.2 else L1
+        flow = "exact" if c_other.vdd == 1.2 or c_other.n_input else "book"  # the 3.3 V p-channel input pair has no design the exact analysis can use
+        _, pk, o_other = fc.stack_choice(c_other, s0, L1_o, flow=flow)
+        g_o, L_o = fc.stack(s0, pk["L23"], pk["L45"])
+        o = fc.optimize(c_other, dataclasses.replace(s0, noise_scale=pk["nu"]), L1_o, g_o, L_o, iterations=40)
         label = f"{name}, L = {L1_o * 1e6:.2f} µm"
-        pm_o = float(fc.pole_ratio_metrics(pk["ratio"])[2])
+        ratio_o = pk["ratio"] if flow == "exact" else pk["ratio_book"]
+        pm_o = float(fc.pole_ratio_metrics(ratio_o)[2])
         other_notes[name] = (pk, o)
         if o["feasible"]:
-            row = candidate_row(c_other, s, o, g_o, L_o)
-            row["verdict"] = (f"stack fails the pole limit: fp2/fu1 = {pk['ratio']:.2f} ({pm_o:.0f}° from Table 6.4); " if pk["ratio"] < s.ratio_min else "") \
+            row = candidate_row(c_other, s0, o, g_o, L_o)
+            row["verdict"] = (f"stack fails the pole limit: fp2/fu1 = {ratio_o:.2f} ({pm_o:.0f}° from Table 6.4); " if ratio_o < s.ratio_min else "") \
                 + ("needs 3.3 V; " if c_other.vdd != 1.2 else "") + f"{o['ID1'] / ref:.2f} × the current"
         else:
-            edge = fc.edge_current(c_other, s, pk)
+            edge = fc.edge_current(c_other, s0, pk)
             row = {**NO_DESIGN, "L1 (µm)": L1_o * 1e6, "ID1 (µA)": edge * 1e6}
-            row["verdict"] = (f"needs 3.3 V; the stack meets the pole limit (fp2/fu1 = {pk['ratio']:.1f}), but the input pair's self-consistent designs end at the current shown "
+            row["verdict"] = (f"needs 3.3 V; by the closed forms the stack meets the pole limit (fp2/fu1 = {ratio_o:.1f}), but the input pair's self-consistent designs end at the current shown "
                               f"({edge / ref:.1f} × the chosen design's), where the curve is still falling: no optimum")
         rows[label] = row
     rep.candidates(rows, chosen_label, digits=4,
@@ -145,7 +142,7 @@ def main():
     first = {}
     for length in shown:
         in1 = fc.input_pair(cfg, length, G_SWEEP)
-        curve = fc.design_curve(s, G_SWEEP, in1, gm_id_cas, b["M2"], b["M5"], 0.0)
+        curve = fc.design_curve(s, G_SWEEP, in1, gm_id_cas, b, 0.0)
         # the self-loading that the design at each gm/ID would have (the book's Figure 6.18b)
         cself_curve = curve["ID1"] * (gm_id_cas["M3"] * b["M3"]["cdd_gm"] + gm_id_cas["M4"] * b["M4"]["cdd_gm"])
         first[length] = {"curve": curve, "cself_over_cltot": cself_curve / (curve["cltot"] + cself_curve), "m": fc.interior_minimum(curve["ID1"])}
@@ -207,18 +204,20 @@ def main():
 
     # ---- the book's flow, step by step ----------------------------------------------------------------------------------------
     in1 = fc.input_pair(cfg, L1, G_SWEEP)
-    sweep_gm, sweep_id, sweep_beta = fc.design_curve_sweep(s, G_SWEEP, in1, gm_id_cas, b["M2"], b["M5"], cself=opt["cself"])
+    sweep_gm, sweep_id, sweep_beta = fc.design_curve_sweep(s, G_SWEEP, in1, gm_id_cas, b, cself=opt["cself"])
     int(np.nanargmin(sweep_id))
-    s07 = fc.Spec(gamma=0.7)
+    s07 = dataclasses.replace(s0, gamma=0.7)
     o07 = fc.optimize(cfg, s07, L1, gm_id_cas, Lcas, iterations=40)
-    vn07, alpha07 = noise_with_tables(cfg, s, o07, gm_id_cas, Lcas)
-    p_design = fc.predict(cfg, s, fc.size(cfg, s, opt, gm_id_cas, Lcas))
+    vn07 = fc.model_noise(cfg, s, fc.size(cfg, s07, o07, gm_id_cas, Lcas))  # the analysis's noise of the circuit sized with gamma = 0.7 (tables' gamma in the devices)
+    p_design = fc.predict(cfg, s, c["design"])
     alpha_design = p_design["alpha_tables_gm"]
-    vn_design = math.sqrt(alpha_design * fc.KB * s.T / (opt["beta"] * opt["cltot"]))
-    lit = fc.choose(cfg, s, kappa=fc.BOOK_KAPPA)
+    vn_design = fc.model_noise(cfg, s, c["design"])
+    lit = fc.choose(cfg, s0, flow="book", kappa=fc.BOOK_KAPPA)
     o_lit = lit["opt"]
-    s_slew = fc.Spec(vod_step=0.8)
-    sw_gm, sw_id, sw_beta = fc.design_curve_sweep(s_slew, G_SWEEP, in1, gm_id_cas, b["M2"], b["M5"], cself=opt["cself"])
+    vn_lit = fc.model_noise(cfg, lit["spec"], lit["design"])
+    vn02 = fc.model_noise(cfg, s, fc.size(cfg, s, o02, gm_id_cas, Lcas))
+    s_slew = dataclasses.replace(s, vod_step=0.8)
+    sw_gm, sw_id, sw_beta = fc.design_curve_sweep(s_slew, G_SWEEP, in1, gm_id_cas, b, cself=opt["cself"])
     ks = int(np.nanargmin(sw_id))
     rows = [
         ["fu1, (6.11) (MHz)", s.fu1 / 1e6, BOOK["fu1"] / 1e6],
@@ -233,26 +232,24 @@ def main():
         ["rself of (6.45) = Cself/(CL + (1 − β) CF)", opt["rself"], float("nan")],
         ["fT1 (GHz)", opt["fT1"] / 1e9, BOOK["fT1"] / 1e9],
         ["fT1/fu1", opt["fT1"] / s.fu1, BOOK["fT1_over_fu1"]],
-        ["κ (6.43)", opt["kappa"], float("nan")],
+        ["κ, current division at the fold node", opt["kappa"], float("nan")],
         ["α (6.54), γ from the tables", p_design["alpha_tables_gm"], 4.2],
         ["iterations to converge (change of Cself < 0.1 %)", float(next((i + 1 for i, h in enumerate(opt["history"]) if abs(h["cself_next"] / max(h["cself"], 1e-30) - 1) < 1e-3), len(opt["history"]))), 4.0],
     ]
     rep.table(["Quantity", "This design", "Book (65 nm)"], rows, caption="The result of the search for the chosen input length, against the book's. (The book's α comes from γ = 0.7 for all devices: α = 2 γ (1 + 3 · 15/18.7) = 4.2.)",
               digits=4, align="lrr")
     variants = [
-        ["this design: γ from the tables", opt["gm_id1"], opt["ID1"] * 1e6, opt["beta"] / s.beta_max, opt["cltot"] * 1e15, alpha_design, vn_design * 1e6],
-        ["γ = 0.7 for all devices (the book's assumption)", o07["gm_id1"], o07["ID1"] * 1e6, o07["beta"] / s.beta_max, o07["cltot"] * 1e15, alpha07, vn07 * 1e6],
-        [f"first-pass κ = {fc.BOOK_KAPPA:g}: L4,5 = {eng(lit['pick']['L45'], 'm')}", o_lit["gm_id1"], o_lit["ID1"] * 1e6, o_lit["beta"] / s.beta_max, o_lit["cltot"] * 1e15,
-         noise_with_tables(cfg, s, o_lit, lit["gm_id_cas"], lit["Lcas"])[1], noise_with_tables(cfg, s, o_lit, lit["gm_id_cas"], lit["Lcas"])[0] * 1e6],
-        ["L1 = 0.2 µm (the book's length)", o02["gm_id1"], o02["ID1"] * 1e6, o02["beta"] / s.beta_max, o02["cltot"] * 1e15, noise_with_tables(cfg, s, o02, gm_id_cas, Lcas)[1],
-         noise_with_tables(cfg, s, o02, gm_id_cas, Lcas)[0] * 1e6],
+        ["this design: γ from the tables", opt["gm_id1"], opt["ID1"] * 1e6, opt["beta"] / s.beta_max, opt["cltot"] * 1e15, vn_design * 1e6],
+        ["γ = 0.7 for all devices (the book's assumption)", o07["gm_id1"], o07["ID1"] * 1e6, o07["beta"] / s07.beta_max, o07["cltot"] * 1e15, vn07 * 1e6],
+        [f"the book's closed forms with κ = {fc.BOOK_KAPPA:g}: L4,5 = {eng(lit['pick']['L45'], 'm')}", o_lit["gm_id1"], o_lit["ID1"] * 1e6, o_lit["beta"] / s.beta_max, o_lit["cltot"] * 1e15, vn_lit * 1e6],
+        ["L1 = 0.2 µm (the book's length)", o02["gm_id1"], o02["ID1"] * 1e6, o02["beta"] / s.beta_max, o02["cltot"] * 1e15, vn02 * 1e6],
         [f"with slewing of a {s_slew.vod_step:g} V output step ((6.58) corrected; the converged self-loading of the first line)", float(sw_gm[ks]), float(sw_id[ks]) * 1e6, float(sw_beta[ks] / s.beta_max),
-         float("nan"), float("nan"), float("nan")],
+         float("nan"), float("nan")],
     ]
-    rep.table(["Design", "(gm/ID)1 (S/A)", "ID1 (µA)", "β/βmax", "CLtot (fF)", "α with the tables' γ", "noise with the tables' γ (µV)"], variants,
-              caption=(f"Variants of the flow, α from the transconductance ratios. The γ = 0.7 design is smaller, but the thermal-noise factor of the p-channel devices of the tables is about 1.4, so the noise it would really have is higher "
-                       f"than the target of {s.vod_noise * 1e6:g} µV (last column: (6.53) with the tables' γ). The line with slewing is the book's remark of Section 6.2.3: only the required unity-gain frequency changes."),
-              digits=4, align="lrrrrrr")
+    rep.table(["Design", "(gm/ID)1 (S/A)", "ID1 (µA)", "β/βmax", "CLtot (fF)", "noise of the analysis (µV)"], variants,
+              caption=(f"Variants of the flow. The γ = 0.7 design is smaller, but the thermal-noise factor of the p-channel devices of the tables is about 1.4, so the noise it would really have (last column: the small-signal analysis of "
+                       f"that circuit with the tables' γ in its devices) is higher than the target of {s.vod_noise * 1e6:g} µV; the other designs are sized for it. The line with slewing is the book's remark of Section 6.2.3: only the required unity-gain frequency changes."),
+              digits=4, align="lrrrrr")
     gammas = {r: fc.branch(cfg, r, gm_id_cas[r], Lcas[r])["gamma"] for r in ("M2", "M5")}
     gamma1 = float(fc.input_pair(cfg, L1, np.array([opt["gm_id1"]]))["gamma"][0])
     rep.text(f"""
@@ -261,7 +258,7 @@ def main():
         The optimum is shallow and sits near weak inversion ({opt['gm_id1']:.1f} S/A), where the gm/ID of the device is close to its maximum, so a larger transconductance is cheap and the transit frequency is still {opt['fT1'] / s.fu1:.0f} times the loop's fu1. The self-loading
         of the output, {eng(opt['cself'], 'F')} from M3 and M4, is {100 * opt['cself_over_cltot']:.0f} % of CLtot after the iteration, which converges in {sum(1 for h in opt['history'] if abs(h['cself_next'] / max(h['cself'], 1e-30) - 1) > 1e-3) + 1} passes (Figure 6.5-2); the first pass without self-loading underestimates the current by {100 * (1 - opt['history'][0]['ID1'] / opt['ID1']):.0f} %.
         With γ = 0.7 for every device the design would need {eng(o07['ID1'], 'A')}, but IHP's p-channel devices have γ = {gammas['M2']:.2f} (tables, M2 at the chosen bias) against {gamma1:.2f} for M1 and {gammas['M5']:.2f} for M5,
-        and M2 carries twice the current of M1; the design uses the tables' γ, which the book names as the refinement of its own assumption.
+        and M2 carries twice the current of M1: that circuit would have {vn07 * 1e6:.0f} µV of noise, {100 * (vn07 / s.vod_noise - 1):.0f} % over the specification. The design uses the tables' γ, which the book names as the refinement of its own assumption.
     """)
 
     # ---- ngspice: the quantities the search balanced, in the sized OTA ------------------------------------------------------
@@ -284,13 +281,13 @@ def main():
         ("M1: γ = Sth/(4 k T gm)", dv["M1"]["gamma"], op["m1a_sth"] / (4 * fc.KB * 300.15 * op["m1a_gm"])),
         ("M2: γ", dv["M2"]["gamma"], op["m2a_sth"] / (4 * fc.KB * 300.15 * op["m2a_gm"])),
         ("M5: γ", dv["M5"]["gamma"], op["m5a_sth"] / (4 * fc.KB * 300.15 * op["m5a_gm"])),
-        ("Cin (6.47) (fF)", p["Cin"] * 1e15, q_sim["Cin"] * 1e15),
-        ("β (6.46)", p["beta"], q_sim["beta"]),
-        ("κ (6.43)", p["kappa"], q_sim["kappa"]),
+        ("Cin, input capacitance with the Miller gain of the fold node (fF)", p["Cin"] * 1e15, q_sim["Cin"] * 1e15),
+        ("β, feedback factor at the crossover", p["beta"], q_sim["beta"]),
+        ("κ, current division at the fold node", p["kappa"], q_sim["kappa"]),
         ("Cself = Cdd3 + Cdd4 (fF)", p["cself"] * 1e15, q_sim["cself"] * 1e15),
-        ("CLtot (6.44) (fF)", p["cltot"] * 1e15, q_sim["cltot"] * 1e15),
+        ("CLtot, (6.44) (fF)", p["cltot"] * 1e15, q_sim["cltot"] * 1e15),
         ("fu1 = β κ gm1/CLtot (MHz)", p["fu1"] / 1e6, q_sim["fu1"] / 1e6),
-        ("fp2 (6.38) (MHz)", p["fp2"] / 1e6, q_sim["fp2"] / 1e6),
+        ("fp2, pole of the fold node with all its conductances (MHz)", p["fp2"] / 1e6, q_sim["fp2"] / 1e6),
         ("α (6.54) with the tables' γ", p["alpha_tables_gm"], fc.alpha_by_gm(op["m1a_sth"] / (4 * fc.KB * 300.15 * op["m1a_gm"]), op["m2a_sth"] / (4 * fc.KB * 300.15 * op["m2a_gm"]),
                                                                   op["m5a_sth"] / (4 * fc.KB * 300.15 * op["m5a_gm"]), op["m1a_gm"], op["m2a_gm"], op["m5a_gm"])),
     ], caption="Operating point of the sized OTA: lookups against ngspice, and the quantities of the search recomputed from the simulated small-signal parameters.")
@@ -303,8 +300,9 @@ def main():
     rep.bullets([
         f"Input pair: LV n-channel (the output branch of Example 6.4 forces the polarity), L1 = {eng(L1, 'm')} instead of the book's 200 nm; the least current is at {eng(L1, 'm')}; the 200 nm design needs {100 * (o02['ID1'] / ref - 1):.1f} % more.",
         f"Result: (gm/ID)1 = {opt['gm_id1']:.1f} S/A and ID1 = {eng(opt['ID1'], 'A')} against 18.7 S/A and {eng(BOOK['ID1'], 'A')} (β/βmax = {opt['beta'] / s.beta_max:.2f} against 0.73; CLtot = {eng(opt['cltot'], 'F')} against {eng(BOOK['cltot'], 'F')}).",
-        f"γ comes from the tables instead of 0.7 for every device: the p-channel devices M2 and M3 are noisier, which raises α from the book's 4.2 to {opt['alpha']:.1f} and costs {100 * (opt['ID1'] / o07['ID1'] - 1):.0f} % of current relative to the 0.7 assumption.",
-        f"The stack differs from Example 6.4's book design (fp2/fu1 {ratio:.2f} against 6.6): the ratio is only just above 4, so the simulated phase margin of Example 6.6 is the better indicator than Table 6.4.",
+        f"γ comes from the tables instead of 0.7 for every device: the p-channel devices M2 and M3 are noisier, which raises α from the book's 4.2 to {alpha_design:.1f} and costs {100 * (opt['ID1'] / o07['ID1'] - 1):.0f} % of current relative to the 0.7 assumption, whose circuit would miss the noise specification by {100 * (vn07 / s.vod_noise - 1):.0f} %.",
+        f"The stack of Example 6.4 puts the pole at {ratio:.1f} fu1 (the book: {book_ratio:g}): {pm:.0f}° of phase margin from Table 6.4 (the book: {BOOK['pm']:.0f}°).",
+        f"The current division and the Miller gain of the fold node are those of the whole node (gm3 + gmb3 + gds3 against gds1 + gds2) instead of (6.43) and (6.47); the noise factor of the design curve is the one that gives the specified noise in the small-signal analysis of the sized circuit ({s.noise_scale:.3f} times (6.54)'s).",
         "The slewing option of Section 6.2.3 is shown as one line of the variants table with the corrected (6.58); the book's own example does not include it.",
     ])
     rep.value("L1", L1, "m")
