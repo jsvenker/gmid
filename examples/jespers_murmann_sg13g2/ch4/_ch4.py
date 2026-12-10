@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import os
+import re
 import sys
 
 import numpy as np
@@ -180,6 +181,84 @@ def source_noise(sim, probe, f, width=0.01, gain_name="gain1g", kinds=("idid", "
     return {kind: (sim[f"onoise_total_{probe}_{kind}"] / sim[gain_name]) ** 2 / band for kind in kinds}
 
 
+# --- thermal noise of the parasitic resistances of the PDK's PSP model ------------------------------------
+#
+# The tables hold the noise of the channel (STH) and its flicker noise (SFL), not that of the model's resistors:
+# the gate resistance of every device and, for the 3.3 V devices, the bulk and well resistances. Their values follow
+# from the PDK's own model cards and the instance's geometry (PSP103's Verilog-A code, PSP103_scaling.include), so the
+# white noise a netlist shows above STH/gm^2 can be predicted without simulating it.
+
+XGW = 1.0e-7  # distance from the gate contact to the channel edge, PSP103's default (the PDK's subcircuits do not set it), m
+NGCON = 2  # gate contacts per finger, as the PDK's subcircuits pass it
+_CARD_FIELDS = ("rint", "rvpoly", "rshg", "rgo", "dlsil", "rbulko", "rwello", "lvaro", "lvarl", "lvarw", "wvaro", "wvarl", "wvarw", "efo")
+_cards = {}
+
+
+def psp_card(mos):
+    """The parameters of the PSP model card that the PDK's library gives the device (its .model line in
+    sg13g2_<family>_parm.lib, the RF twin for an RF device), as the library's expressions: name -> text. Only the
+    parameters of `_CARD_FIELDS` that the card sets are returned (the others have PSP103's default, 0, except efo, 1)."""
+    name = f"sg13g2_{mos.subckt[5:]}_psp" + ("_rf" if mos.rfmode else "")
+    path = os.path.join(os.environ["PDK_ROOT"], os.environ.get("PDK", "ihp-sg13g2"), "libs.tech", "ngspice", "models", f"sg13g2_mos{mos.family}_parm.lib")
+    if (path, name) not in _cards:
+        with open(path, encoding="utf-8", errors="replace") as file:
+            lines = file.read().splitlines()
+        start = next(i for i, line in enumerate(lines) if line.lower().startswith(f".model {name} "))
+        card = [lines[start]]
+        for line in lines[start + 1:]:
+            if line.startswith("+"):
+                card.append(line[1:])
+            elif line.startswith("."):
+                break
+        pairs = re.findall(r"([A-Za-z_]\w*)\s*=\s*('[^']*'|[^\s]+)", " ".join(card))
+        _cards[path, name] = {key.lower(): value for key, value in pairs if key.lower() in _CARD_FIELDS}
+    return _cards[path, name]
+
+
+def psp_value(mos, key, W, L, ng):
+    """One parameter of `psp_card` evaluated for an instance of total width W, length L and ng fingers (the library's
+    expressions use ng, w, l, rfmode and pre_layout)."""
+    card = psp_card(mos)
+    if key not in card:
+        return 1.0 if key == "efo" else 0.0
+    expression = card[key].strip("'")
+    return float(eval(expression, {"__builtins__": {}}, dict(ng=ng, w=W, l=L, rfmode=mos.rfmode, pre_layout=1)))
+
+
+def gate_resistance(mos, W, L, ng):
+    """Gate resistance (ohm) between the gate terminal and the intrinsic gate of the PSP device the PDK's subcircuit builds
+    for an instance W wide with ng fingers (m = 1): PSP103's RG of one finger, RSHG (Wf / (3 NGCON) + XGW) / (NGCON L)
+    + RINT / (Wf Lf) + NF RGO, divided by the NF fingers in parallel (Wf, Lf: the finger's width and length with the
+    model's LVAR and WVAR offsets)."""
+    p = {key: psp_value(mos, key, W, L, ng) for key in _CARD_FIELDS}
+    finger = W / ng
+    del_l = p["lvaro"] * (1 + p["lvarl"] * 1e-6 / L) * (1 + p["lvarw"] * 1e-6 / finger)
+    del_w = p["wvaro"] * (1 + p["wvarl"] * 1e-6 / L) * (1 + p["wvarw"] * 1e-6 / finger)
+    length, width = L + del_l, finger + del_w
+    xgwe = max(XGW - 0.5 * del_w, 1e-9)
+    per_finger = (p["rshg"] * (width / (3 * NGCON) + xgwe) / (NGCON * (length + p["dlsil"])) + (p["rint"] + p["rvpoly"]) / (width * length) + ng * p["rgo"])
+    return max(per_finger, 0.0) / ng
+
+
+def bulk_resistance(mos, W, L, ng):
+    """Bulk and well resistances (ohm, in series between the bulk terminal and the intrinsic bulk) of the same instance:
+    PSP103's RBULK and RWELL, NF RBULKO and NF RWELLO per finger, in parallel over the NF fingers."""
+    return psp_value(mos, "rbulko", W, L, ng), psp_value(mos, "rwello", W, L, ng)
+
+
+def parasitic_noise(mos, W, L, ng, gmb_gm):
+    """Input-referred white noise (V^2/Hz) of the model's parasitic resistances at low frequency: the gate resistance in
+    series with the gate, 4 k T Rg, and the bulk and well resistances in series with the bulk terminal, 4 k T (Rbulk + Rwell) (gmb/gm)^2
+    (the drain-current noise of a resistor in the bulk path is gmb^2 4 k T R, which the gate refers through gm)."""
+    rbulk, rwell = bulk_resistance(mos, W, L, ng)
+    return 4 * KB * mos.TEMP * (gate_resistance(mos, W, L, ng) + (rbulk + rwell) * gmb_gm**2)
+
+
+def flicker_exponent(mos):
+    """The exponent alpha of the model's flicker noise, 1/f^alpha: the card's EFO (1 where it sets none)."""
+    return psp_value(mos, "efo", 1.0, 1.0, 1)
+
+
 # --- the differential pair of the book's Figure 4.20 ---------------------------------------------
 
 def diff_pair_deck(mos, W, L, I0, vid_pk, RL, f0=1e6, periods=8, tag="dp", vds=None, vcm=None, vgs=None, steps=1024,
@@ -264,17 +343,17 @@ def diff_pair_hd(mos, W, L, I0, vid_pk, RL, tag, f0=1e6, periods=8, vcm=None, **
                 vcm=vcm, g=sim["m1_gm"] / sim["m1_id"], amplitude=amplitude)
 
 
-def grounded_pair_hd(mos, W, L, I0, vid_pk, vg, vd, tag, f0=1e6, periods=8, steps=1024):
+def grounded_pair_hd(mos, W, L, I0, vid_pk, vg, vd, tag, f0=1e6, periods=8, steps=1024, extra=()):
     """The differential pair with its drains on ideal voltage sources `vd` (AC grounded, the
     book's Figures 4.18 and 4.19), gates at `vg` +- vid_pk/2, an ideal tail current I0 and the
     bulks on the rail of the pair's polarity. Returns the operating point of M1 (`sim`), HD2 and
-    HD3 of the differential drain current (dB) and the differential transconductance."""
+    HD3 of the differential drain current (dB) and the differential transconductance. `extra` lines (such as .options) go into the deck."""
     n_channel = mos.polarity == "n"
     rail = "0" if n_channel else "vdd"
     tail = f"I0 s 0 DC {I0}" if n_channel else f"I0 vdd s DC {I0}"
     deck = [
         f"* differential pair with grounded drains: {mos.name}, W = {W * 1e6:.3f} um, I0 = {I0 * 1e3:.4f} mA, vid_pk = {vid_pk * 1e3:g} mV",
-        *tech.header(mos), TRAN_OPTIONS,
+        *tech.header(mos), TRAN_OPTIONS, *extra,
         mos.instance("M1", "dm", "ip", "s", rail, W=W, L=L), mos.instance("M2", "dp", "im", "s", rail, W=W, L=L),
         f"VDD vdd 0 {mos.vdd}", tail, f"VDM dm 0 {vd}", f"VDP dp 0 {vd}",
         f"VIP ip 0 DC {vg} SIN({vg} {vid_pk / 2} {f0})", f"VIM im 0 DC {vg} SIN({vg} {-vid_pk / 2} {f0})",
@@ -305,13 +384,32 @@ def q_for_hd3_pair(G, hd3_db, vid_pk):
     return float(np.exp(brentq(lambda lq: hd3_pair_ekv(G, np.exp(lq), vid_pk) - target, np.log(1e-8), np.log(1e6))))
 
 
-def hd3_pair_table(mos, **at):
-    """HD3 per volt-squared of the differential pair with AC-grounded drains from the Taylor
-    coefficients of one transistor at a bias point (keywords of `lookup`): the differential
-    output current has the third-order coefficient gm3/24 - gm2^2/(8 gm1), so that
-    HD3 = |gm3/gm1 - 3 (gm2/gm1)^2| vid_pk^2 / 96. Returns |gm3/gm1 - 3 (gm2/gm1)^2| / 96."""
-    gm1, gm2, gm3 = (mos.lookup(name, **at) for name in ("GM", "GM2", "GM3"))
-    return np.abs(gm3 / gm1 - 3 * (gm2 / gm1) ** 2) / 96
+def pair_series(mos, W, RL, **at):
+    """Coefficients a1 and a3 of the differential pair of the book's Figure 4.20, transistors W wide, from the tables' derivatives
+    of the drain current at a bias point (keywords of `lookup`, arrays are broadcast). RL is the resistance from the supply to
+    each drain (RL = 0: the drains sit on ideal voltage sources, the circuit of the book's Figures 4.18 and 4.19); the tail
+    current is ideal. With u = vid/2 at one gate and -u at the other, each drain current is a1 u + a3 u^3 (the even terms
+    cancel because the tail fixes the sum of the two currents and the common source node takes the second-order movement
+    s2 u^2 that does it) and the differential output voltage is RL (a1 vid + a3 vid^3 / 4): a1 = gm / (1 + gds RL), the
+    gain per volt of vid being RL a1. The cubic coefficient follows from the series of the drain current in the gate-source
+    and drain-source voltages with the load feedback (vds = -RL i - s), by the same coefficient comparison as eqs. (4.39) and
+    (4.40); with RL = 0 and gds neglected it is gm3/6 - gm2^2/(2 gm), the book's gm3/24 - gm2^2/(8 gm) per vid^3. The body
+    effect of the moving source is left out: in weak inversion its contribution cancels, because the tail current alone
+    fixes the pair's characteristic there, and Example 4.4 checks the result against ngspice."""
+    d = cs_derivatives(mos, W, **at)
+    gm, gds, gm2, x11, gds2, gm3 = d["GM"], d["GDS"], d["GM2"], d["X11"], d["GDS2"], d["GM3"]
+    x21, x12, gds3 = d["X21"], d["X12"], d["GDS3"]
+    a1 = gm / (1 + gds * RL)
+    s2 = (gm2 / 2 - x11 * RL * a1 + gds2 * RL**2 * a1**2 / 2) / (gm + gds)
+    a3 = (gm3 / 6 - gm2 * s2 + x11 * s2 * (RL * a1 - 1) + gds2 * RL * a1 * s2 - x21 * RL * a1 / 2
+          + x12 * RL**2 * a1**2 / 2 - gds3 * RL**3 * a1**3 / 6) / (1 + gds * RL)
+    return a1, a3
+
+
+def pair_hd3(a1, a3, vid_pk):
+    """HD3 (a ratio) of a sine of differential amplitude vid_pk through the pair of `pair_series`: the third harmonic is
+    |a3| vid^3 / 16 and the fundamental a1 vid + 3 a3 vid^3 / 16."""
+    return np.abs(a3) * vid_pk**2 / 16 / np.abs(a1 + 3 * a3 * vid_pk**2 / 16)
 
 
 def hd2_cs_table(mos, **at):

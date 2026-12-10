@@ -8,7 +8,7 @@ gamma = 0.8, gm = 13.2 mS, ID = 1.9 mA, ID/W = 84.4 uA/um, W = 22.4 um.
 
 import numpy as np
 
-from _ch4 import KB, book_lengths, fit_white_and_flicker, gamma, igs_lines, snap_length
+from _ch4 import KB, book_lengths, fit_white_and_flicker, gamma, gate_resistance, igs_lines, parasitic_noise, psp_value, snap_length
 from bookkit import Report, eng, figure, spice, tech
 
 VN = 1e-9  # input-referred thermal noise, V/rtHz
@@ -201,6 +201,15 @@ def main():
     fmax_fit = 3e9
     sw, sf, fco_sim, _ = fit_white_and_flicker(f, s_in, fmax_fit)
     fco_table = d["sfl"] / d["sth"]
+    # what the tables and the PDK's parameters say about the noise of the sized stage (nothing of it taken from the simulated spectrum): the channel's STH/gm² (the specification),
+    # the thermal noise of the model's gate resistance (RINT/(W L) of the card, `parasitic_noise`) and the flicker noise SFL/(gm² f)
+    gmb_gm = float(mos.lookup("GMB_GM", GM_ID=d["g"], L=d["L"]))
+    r_gate = gate_resistance(mos, d["W"], d["L"], d["ng"])
+    rint = psp_value(mos, "rint", d["W"], d["L"], d["ng"])
+    s_par = parasitic_noise(mos, d["W"], d["L"], d["ng"], gmb_gm)
+    sth_in, sfl_in = d["sth"] / d["gm"] ** 2, d["sfl"] / d["gm"] ** 2
+    pred_1g = sth_in + s_par + sfl_in / 1e9
+    fco_pred = sfl_in / (sth_in + s_par)
     rep.compare([
         ("VGS (V)", d["VGS"], sim["m1_vgs"]),
         ("VDS (V)", d["vds"], sim["m1_vds"]),
@@ -211,11 +220,17 @@ def main():
         ("STH, drain-current thermal noise (A²/Hz)", d["sth"], sim["m1_sth"]),
         ("SFL, flicker noise at 1 Hz (A²/Hz)", d["sfl"], sim["m1_sfl"]),
         ("fT = gm / (2 pi Cgg) (GHz)", d["fT"] / 1e9, gm_sim / (2 * np.pi * sim["m1_cgg"]) / 1e9),
-        ("vn at 1 GHz, channel thermal noise: idid + igig (nV/rtHz)", VN * 1e9, np.sqrt(thermal) * 1e9),
-        ("vn at 1 GHz, all noise sources (nV/rtHz)", VN * 1e9, np.sqrt(total_1g) * 1e9),
-        ("flicker corner fco = SFL / STH (MHz)", fco_table / 1e6, fco_sim / 1e6),
+        ("vn at 1 GHz, channel thermal noise: idid + igig (nV/rtHz)", np.sqrt(sth_in) * 1e9, np.sqrt(thermal) * 1e9),
+        ("vn at 1 GHz, thermal noise of the gate resistance (nV/rtHz)", np.sqrt(s_par) * 1e9, np.sqrt(share["rgate"]) * 1e9),
+        ("vn at 1 GHz, flicker noise (nV/rtHz)", np.sqrt(sfl_in / 1e9) * 1e9, np.sqrt(share["flicker"]) * 1e9),
+        ("vn at 1 GHz, all noise sources (nV/rtHz)", np.sqrt(pred_1g) * 1e9, np.sqrt(total_1g) * 1e9),
+        ("flicker corner fco = SFL / (STH + gm² 4kT Rg) (MHz)", fco_pred / 1e6, fco_sim / 1e6),
     ], caption=f"W = {d['W'] * 1e6:.2f} µm in {d['ng']} fingers, L = {eng(d['L'], 'm')}, ID = {eng(d['ID'], 'A')}, CL = {eng(CL, 'F')} (FO = {FO:g}). "
-               "The corner of the last row is fitted to the ngspice spectrum (S = Sw + Sf/f).")
+               "The gate resistance is the PDK's RINT/(W L) (parameter of the model card; the bulk of this device has no resistance); the corner of the last row is fitted to the ngspice spectrum (S = Sw + Sf/f).")
+    rep.book_formula([
+        ("vn at 1 GHz, all noise sources: the specification (nV/rtHz)", VN * 1e9, np.sqrt(total_1g) * 1e9),
+        ("flicker corner fco = SFL / STH (MHz)", fco_table / 1e6, fco_sim / 1e6),
+    ], caption="The specification (the channel's thermal noise alone) and the book's corner, eq. (4.16), against ngspice's total noise at 1 GHz and the corner fitted to its spectrum.")
     names = {"idid": "idid: channel thermal noise", "igig": "igig: the part of it that the model correlates with the gate",
              "rgate": "rgate: thermal noise of the gate resistance", "flicker": "flicker noise",
              "igd": "igd: gate-drain tunnelling", "igs": "igs: gate-source tunnelling", "ibd": "ibd: drain-bulk junction"}
@@ -236,7 +251,6 @@ def main():
     ax.set_ylim(0.5, 1e3)
     ax.legend(loc="upper right")
     rep.figure(fig, "spectrum", "Input-referred noise spectrum of the sized stage: ngspice noise analysis against the lookup tables (the book's Figure 4.7).")
-    r_gate = share["rgate"] / (4 * KB * mos.TEMP)
     excess = np.sqrt(total_1g / (d["sth"] / gm_sim**2)) - 1
     model = np.sqrt(d["sth"] + d["sfl"] / f) / gm_sim
     low = f <= 1e6
@@ -245,10 +259,11 @@ def main():
         own outputs `sid` and `sfl`: below 1 MHz the ngspice spectrum follows (STH + SFL/f)^0.5 / gm within
         {100 * np.max(np.abs(np.sqrt(s_in[low]) / model[low] - 1)):.2f} %. At 1 GHz the model splits the channel's thermal noise between two sources, idid and igig,
         which add up to {np.sqrt(thermal) * 1e9:.3f} nV/rtHz, the specification. The total is {100 * excess:.1f} % above it, from two
-        contributions the tables do not hold: the thermal noise of the model's gate resistance, {np.sqrt(share['rgate']) * 1e9:.2f} nV/rtHz
-        (that of a {r_gate:.1f} Ω resistor in series with the gate), and the flicker noise still present at 1 GHz,
-        {np.sqrt(share['flicker']) * 1e9:.2f} nV/rtHz. The flicker corner fitted to the ngspice spectrum is {100 * (fco_sim / fco_table - 1):+.1f} %
-        from the table's SFL/STH, because the white noise in ngspice is {100 * (sw * gm_sim**2 / d['sth'] - 1):.1f} % above the channel's.
+        contributions that the specification leaves out: the thermal noise of the model's gate resistance, {np.sqrt(share['rgate']) * 1e9:.2f} nV/rtHz
+        (a resistor of {r_gate:.1f} Ω in series with the gate: the PDK's RINT of {rint * 1e12:.1f} Ω µm² over the gate area W L, the {d['ng']} fingers in parallel; predicted {np.sqrt(s_par) * 1e9:.2f} nV/rtHz),
+        and the flicker noise still present at 1 GHz, {np.sqrt(share['flicker']) * 1e9:.2f} nV/rtHz (the tables' SFL/(gm² f): {np.sqrt(sfl_in / 1e9) * 1e9:.2f} nV/rtHz). Added to the channel's noise they give a total
+        {100 * (np.sqrt(pred_1g / sth_in) - 1):.1f} % above the specification, {100 * abs(np.sqrt(pred_1g / total_1g) - 1):.1f} % from ngspice's total. The gate resistance also lowers the corner: the fitted corner is {100 * (fco_sim / fco_table - 1):+.1f} %
+        from the table's SFL/STH, because the white noise in ngspice is {100 * (sw * gm_sim**2 / d['sth'] - 1):.1f} % above the channel's, and {100 * (fco_sim / fco_pred - 1):+.2f} % from SFL/(STH + gm² 4kT Rg), the corner of the channel with the gate resistance's noise added.
     """)
 
     rep.heading("Differences from the book")
